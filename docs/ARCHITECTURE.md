@@ -1,6 +1,6 @@
 # Architecture
 
-The `veyra` crate owns the image model and analysis algorithms. `rea` parses a command, opens an engine and dispatches a query. The interactive shell uses the same query, address resolution and rendering functions.
+The `veyra` crate owns the image model and analysis algorithms. `vra` parses a command, opens an engine and dispatches a query. The interactive shell uses the same query, address resolution and rendering functions.
 
 | Module | Responsibility |
 | --- | --- |

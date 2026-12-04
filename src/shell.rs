@@ -151,7 +151,7 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
     loop {
         let line = if tty {
             match ed.readline(&format!(
-                "rea{}> ",
+                "vra{}> ",
                 seek.map_or_else(String::new, |a| format!("@{a:x}"))
             )) {
                 Ok(s) => s,
@@ -175,6 +175,7 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
         let result = (|| -> Result<bool> {
             let (words, o) = cli::parse(shell_words::split(line)?, defaults.clone())?;
             let (cmd, args) = words.split_first().ok_or("missing command")?;
+            o.validate_range(cmd)?;
             match cmd.as_str() {
                 "quit" | "exit" => return Ok(false),
                 "help" => writeln!(w, "{}", cli::HELP)?,
@@ -259,7 +260,7 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
         match result {
             Ok(true) => {}
             Ok(false) => break,
-            Err(e) if tty => eprintln!("rea: {e}"),
+            Err(e) if tty => eprintln!("vra: {e}"),
             Err(e) => return Err(e),
         }
     }

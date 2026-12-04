@@ -37,13 +37,15 @@ pub const COMMANDS: &[&str] = &[
     "help",
     "quit",
 ];
-pub const HELP: &str = "rea <command> <file> [options]
-rea open [file] [options]              interactive shell or commands on stdin
+pub const HELP: &str = "vra <command> <file> [options]
+vra [--start-address ADDRESS] [--stop-address ADDRESS] <file>    linear disassembly with either bound
+vra open [file] [options]              interactive shell or commands on stdin
 
 Inspect     info  headers  sections  segments  slices  symbols  imports  exports  libraries
             commands  fixups  pac  metadata  relocations  debug  strings
 Analyze     functions  disasm  ir  cfg  decompile  callgraph  xrefs
 Navigate    --function NAME|ADDRESS, --at ADDRESS, --symbol NAME, map --file-offset N
+Range       disasm --start-address ADDRESS (inclusive), --stop-address ADDRESS (exclusive)
 Input       --arch arm64|arm64e|arm32|thumb|x86|x86-64, --raw, --base ADDRESS
 Analysis    --workers N, --max-instructions N, --linear, --source, --debug-file FILE, --unoptimized
 Output      --format text|json, --json, --filter TEXT, --limit N, --min-length N
@@ -57,6 +59,8 @@ pub struct Options {
     pub db: Option<PathBuf>,
     pub json: bool,
     pub at: Option<String>,
+    pub start_address: Option<u64>,
+    pub stop_address: Option<u64>,
     pub workers: usize,
     pub budget: usize,
     pub limit: usize,
@@ -76,6 +80,8 @@ impl Default for Options {
             db: None,
             json: false,
             at: None,
+            start_address: None,
+            stop_address: None,
             workers: std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
             budget: 8192,
             limit: 1_000_000,
@@ -90,6 +96,23 @@ impl Default for Options {
         }
     }
 }
+impl Options {
+    pub fn has_range(&self) -> bool {
+        self.start_address.is_some() || self.stop_address.is_some()
+    }
+    pub fn validate_range(&self, cmd: &str) -> Result<()> {
+        if self.has_range() && cmd != "disasm" {
+            return Err("usage: address bounds apply only to disasm".into());
+        }
+        if self.start_address.is_some() && self.at.is_some() {
+            return Err(
+                "usage: choose one start using --start-address, --function, --symbol or --at"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
 pub fn parse(
     args: impl IntoIterator<Item = String>,
     mut o: Options,
@@ -97,6 +120,26 @@ pub fn parse(
     let mut args = args.into_iter();
     let mut free = vec![];
     while let Some(a) = args.next() {
+        let (flag, inline) = a
+            .split_once('=')
+            .map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+        if matches!(flag, "--start-address" | "--stop-address") {
+            let value = inline
+                .map(str::to_owned)
+                .or_else(|| args.next())
+                .ok_or_else(|| format!("{flag} requires an address"))?;
+            let address =
+                number(&value).map_err(|_| format!("invalid address for {flag}: {value}"))?;
+            let bound = if flag == "--start-address" {
+                &mut o.start_address
+            } else {
+                &mut o.stop_address
+            };
+            if bound.replace(address).is_some() {
+                return Err(format!("{flag} specified twice").into());
+            }
+            continue;
+        }
         let mut value = || args.next().ok_or_else(|| format!("{a} requires a value"));
         let mut count = |max| -> Result<usize> {
             let n = number(&value()?)?;
@@ -155,6 +198,7 @@ pub fn address(e: &Engine, o: &Options, seek: Option<u64>) -> Result<u64> {
     }
 }
 pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Result<Value> {
+    o.validate_range(cmd)?;
     let result = match cmd {
         "map" => metadata::mappings(
             &e.image,
@@ -202,11 +246,33 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
             json!(rows)
         }
         "disasm" | "decompile" | "cfg" | "ir" => {
-            let a = address(e, o, seek)?;
-            if cmd == "disasm" && o.linear {
+            let a = match o.start_address {
+                Some(start) => start,
+                None => address(e, o, seek)?,
+            };
+            if cmd == "disasm" && (o.linear || o.has_range()) {
+                if o.stop_address.is_some_and(|stop| stop <= a) {
+                    return Err(format!(
+                        "usage: --stop-address must be greater than the start address {a:#x}"
+                    )
+                    .into());
+                }
                 let mut d = e.components.decoder(&e.image, a)?;
-                let ins = analysis::linear_with(d.as_mut(), &e.image, a, o.budget.min(o.limit))?;
-                json!({"instructions":disassembly(e,ins.iter(),o)?,"mode":"linear"})
+                let scan = analysis::linear_range(
+                    d.as_mut(),
+                    &e.image,
+                    a,
+                    o.stop_address,
+                    o.budget.min(o.limit),
+                )?;
+                json!({
+                    "instructions": disassembly(e,scan.instructions.iter(),o)?,
+                    "mode": "linear",
+                    "start_address": a,
+                    "stop_address": o.stop_address,
+                    "next_address": scan.next_address,
+                    "stop_reason": scan.stop_reason,
+                })
             } else {
                 let mut f = e.function(a, o.budget)?;
                 for r in &mut f.references {
@@ -389,6 +455,16 @@ pub fn print(w: &mut impl Write, cmd: &str, mut v: Value, o: &Options) -> Result
                 }
             }
             writeln!(w)?
+        }
+        if let Some(stop) = o.stop_address
+            && let Some(next) = v["next_address"].as_u64()
+            && next < stop
+        {
+            writeln!(
+                w,
+                "/* stopped at {next:#x}: {} */",
+                cell("", &v["stop_reason"])
+            )?;
         }
     } else if cmd == "ir" || cmd == "cfg" {
         writeln!(w, "function {:#x}", v["entry"].as_u64().unwrap_or_default())?;

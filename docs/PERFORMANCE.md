@@ -43,7 +43,7 @@ Symbol rows compare full-process symbol listing on the same native binary with t
 ```sh
 cargo build --release --locked
 cargo bench --bench stages --locked
-python3 benches/commands.py --rea target/release/rea --samples 9 --functions 512
+python3 benches/commands.py --vra target/release/vra --samples 9 --functions 512
 ```
 
 The command harness uses Python 3, Clang and POSIX wait4. It includes external symbol tools when available.

@@ -255,16 +255,65 @@ pub fn linear_with(
     address: u64,
     limit: usize,
 ) -> Result<Vec<Instruction>> {
-    let (section, _) = image.code(address).ok_or("invalid code address")?;
+    Ok(linear_range(d, image, address, None, limit)?.instructions)
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinearStop {
+    StopAddress,
+    SectionEnd,
+    InstructionLimit,
+    Undecodable,
+}
+
+pub struct LinearScan {
+    pub instructions: Vec<Instruction>,
+    pub next_address: u64,
+    pub stop_reason: LinearStop,
+}
+
+/// Decode adjacent instructions within the starting executable section and optional exclusive end.
+pub fn linear_range(
+    d: &mut dyn Decoder,
+    image: &Image,
+    address: u64,
+    stop: Option<u64>,
+    limit: usize,
+) -> Result<LinearScan> {
+    let (_, code) = image.code(address).ok_or_else(|| {
+        format!("start address {address:#x} is outside executable file-backed data")
+    })?;
+    let length = match stop {
+        Some(end) if end <= address => return Err("stop address must exceed start address".into()),
+        Some(end) => (end - address).min(code.len() as u64) as usize,
+        None => code.len(),
+    };
+    let mut bytes = &code[..length];
     let mut pc = address;
     let mut out = vec![];
-    while out.len() < limit && pc - section.address < section.file_size.min(section.size) {
+    let stop_reason = loop {
+        if bytes.is_empty() {
+            break if Some(pc) == stop {
+                LinearStop::StopAddress
+            } else {
+                LinearStop::SectionEnd
+            };
+        }
+        if out.len() >= limit {
+            break LinearStop::InstructionLimit;
+        }
         checkpoint()?;
-        let Some(i) = decode::at(d, image, pc) else {
-            break;
+        let Some(i) = decode::from_bytes(d, image, pc, bytes) else {
+            break LinearStop::Undecodable;
         };
+        bytes = &bytes[usize::from(i.size)..];
         pc = i.end();
         out.push(i);
-    }
-    Ok(out)
+    };
+    Ok(LinearScan {
+        instructions: out,
+        next_address: pc,
+        stop_reason,
+    })
 }

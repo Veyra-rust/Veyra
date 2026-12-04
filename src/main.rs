@@ -6,28 +6,42 @@ use veyra::{
 fn run() -> Result<()> {
     let (args, o) = cli::parse(std::env::args().skip(1), Options::default())
         .map_err(|e| format!("usage: {e}"))?;
-    let cmd = args.first().map_or("help", String::as_str);
+    let (cmd, positionals) = match args.as_slice() {
+        [file]
+            if o.has_range()
+                && !cli::COMMANDS.contains(&file.as_str())
+                && !matches!(file.as_str(), "shell" | "version") =>
+        {
+            ("disasm", args.as_slice())
+        }
+        [cmd, rest @ ..] => (cmd.as_str(), rest),
+        [] if o.has_range() => {
+            return Err("usage: address-range disassembly requires a file".into());
+        }
+        [] => ("help", args.as_slice()),
+    };
     if cmd == "help" {
         println!("{}", cli::HELP);
         return Ok(());
     }
     if cmd == "version" {
-        println!("rea {}", env!("CARGO_PKG_VERSION"));
+        println!("vra {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    o.validate_range(cmd)?;
     ctrlc::set_handler(|| {
         veyra::analysis::CANCEL.store(true, std::sync::atomic::Ordering::Relaxed)
     })?;
     if matches!(cmd, "open" | "shell") {
-        if args.len() > 2 {
-            return Err("usage: rea open [file]".into());
+        if positionals.len() > 1 {
+            return Err("usage: vra open [file]".into());
         }
-        return veyra::shell::run(args.get(1).map(String::as_str), o);
+        return veyra::shell::run(positionals.first().map(String::as_str), o);
     }
-    if !cli::COMMANDS.contains(&cmd) || args.len() != 2 {
-        return Err("usage: rea <command> <file> [options] (see rea help)".into());
+    if !cli::COMMANDS.contains(&cmd) || positionals.len() != 1 {
+        return Err("usage: vra <command> <file> [options] (see vra help)".into());
     }
-    let mut e = Engine::open(args[1].as_ref(), &o.load, o.db.as_deref())?;
+    let mut e = Engine::open(positionals[0].as_ref(), &o.load, o.db.as_deref())?;
     let v = cli::query(&mut e, cmd, &o, None)?;
     cli::print(&mut std::io::stdout().lock(), cmd, v, &o)?;
     if o.stats {
@@ -45,7 +59,7 @@ fn main() {
         {
             return;
         }
-        eprintln!("rea: {e}");
+        eprintln!("vra: {e}");
         std::process::exit(
             if veyra::analysis::CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
                 130

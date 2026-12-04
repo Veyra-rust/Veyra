@@ -1,5 +1,9 @@
 /target/
 /build/
+.DS_Store
+/.vra/
+*.vra.sqlite*
+*.vra-history
 /.rea/
 *.rea.sqlite*
 *.rea-history

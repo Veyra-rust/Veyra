@@ -8,7 +8,7 @@ description = "Terminal-native static binary comprehension"
 build = "build.rs"
 
 [[bin]]
-name = "rea"
+name = "vra"
 path = "src/main.rs"
 
 [dependencies]

@@ -188,7 +188,18 @@ impl Decoder for Capstone {
 }
 pub fn at(d: &mut dyn Decoder, image: &Image, address: u64) -> Option<Instruction> {
     let (_, bytes) = image.code(address)?;
+    from_bytes(d, image, address, bytes)
+}
+pub(crate) fn from_bytes(
+    d: &mut dyn Decoder,
+    image: &Image,
+    address: u64,
+    bytes: &[u8],
+) -> Option<Instruction> {
     let mut ins = d.decode(bytes, address)?;
+    if ins.address != address || ins.size == 0 || usize::from(ins.size) > bytes.len() {
+        return None;
+    }
     if let Some((_, records)) = image.relocations.range(address..ins.end()).next() {
         ins.relocation = Some(
             records

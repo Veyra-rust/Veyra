@@ -42,5 +42,5 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - run: python3 tests/matrix.py --rea target/release/rea --require-linked
+      - run: python3 tests/matrix.py --vra target/release/vra --require-linked
       - run: cargo bench --locked --bench stages --no-run

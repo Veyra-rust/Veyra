@@ -29,20 +29,172 @@ fn raw(bytes: &[u8], arch: &str) -> (TempDir, Image) {
     .unwrap();
     (dir, image)
 }
+fn raw_cli() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vra"));
+    cmd.args(["--raw", "--arch", "x86-64", "--base", "0x1000", "--json"]);
+    cmd
+}
 fn cli(path: &Path, cmd: &str, extra: &[&str]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_rea"))
-        .arg(cmd)
-        .arg(path)
-        .args(["--raw", "--arch", "x86-64", "--base", "0x1000", "--json"])
-        .args(extra)
-        .output()
-        .unwrap();
+    let output = raw_cli().arg(cmd).arg(path).args(extra).output().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+#[test]
+fn address_range_shorthand_and_explicit_command_agree() {
+    // ret followed by a 3-byte add and another ret, all within the same mapping.
+    let (dir, _) = raw(&[0xc3, 0x83, 0xc0, 3, 0xc3], "x86-64");
+    let path = dir.path().join("sample.bin");
+    let run = raw_cli()
+        .args(["--start-address", "0x1000", "--stop-address=4100"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(run.stderr.is_empty());
+    let scan: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(
+        scan,
+        cli(
+            &path,
+            "disasm",
+            &["--start-address=4096", "--stop-address", "0x1004"]
+        )
+    );
+    assert_eq!(scan["mode"], "linear");
+    assert_eq!(scan["start_address"], 4096);
+    assert_eq!(scan["stop_address"], 4100);
+    assert_eq!(scan["next_address"], 4100);
+    assert_eq!(scan["stop_reason"], "stop_address");
+    let rows = scan["instructions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["mnemonic"], "ret");
+    assert_eq!(rows[1]["mnemonic"], "add");
+    assert_eq!(
+        cli(&path, "disasm", &[])["instructions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+#[test]
+fn address_range_reports_incomplete_scans() {
+    let (dir, _) = raw(&[0x90, 0x83, 0xc0, 3, 0xc3], "x86-64");
+    let path = dir.path().join("sample.bin");
+    for (options, reason, next, count) in [
+        (vec!["--stop-address", "0x1003"], "undecodable", 0x1001, 1),
+        (
+            vec!["--at", "0x1001", "--stop-address", "0x1003"],
+            "undecodable",
+            0x1001,
+            0,
+        ),
+        (vec!["--start-address", "0x1001"], "section_end", 0x1005, 2),
+        (
+            vec!["--stop-address", "0xffffffffffffffff"],
+            "section_end",
+            0x1005,
+            3,
+        ),
+        (
+            vec!["--stop-address", "0x1005", "--limit", "2"],
+            "instruction_limit",
+            0x1004,
+            2,
+        ),
+        (
+            vec!["--stop-address", "0x1005", "--max-instructions", "1"],
+            "instruction_limit",
+            0x1001,
+            1,
+        ),
+    ] {
+        let v = cli(&path, "disasm", &options);
+        assert_eq!(v["stop_reason"], reason);
+        assert_eq!(v["next_address"], next);
+        assert_eq!(v["instructions"].as_array().unwrap().len(), count);
+    }
+}
+#[test]
+fn invalid_address_range_cli_errors() {
+    let (dir, _) = raw(&[0x90, 0xc3], "x86-64");
+    let path = dir.path().join("sample.bin");
+    for (cmd, args, code, diagnostic) in [
+        (
+            "disasm",
+            vec!["--start-address", "0x1001", "--stop-address", "0x1000"],
+            2,
+            "greater",
+        ),
+        ("disasm", vec!["--stop-address", "0x1000"], 2, "greater"),
+        (
+            "disasm",
+            vec!["--start-address", "0x1002"],
+            1,
+            "outside executable",
+        ),
+        (
+            "disasm",
+            vec!["--start-address", "0x1000", "--at", "0x1001"],
+            2,
+            "choose one start",
+        ),
+        ("info", vec!["--stop-address=9"], 2, "only to disasm"),
+        ("disasm", vec!["--stop-address"], 2, "requires an address"),
+        (
+            "disasm",
+            vec!["--start-address=0x10000000000000000"],
+            2,
+            "invalid address",
+        ),
+        (
+            "disasm",
+            vec!["--start-address", "1", "--start-address=2"],
+            2,
+            "specified twice",
+        ),
+    ] {
+        let run = raw_cli().arg(cmd).arg(&path).args(&args).output().unwrap();
+        assert_eq!(run.status.code(), Some(code), "{args:?}");
+        assert!(run.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains(diagnostic),
+            "{args:?}"
+        );
+    }
+}
+#[test]
+fn shell_range_uses_seek_for_an_omitted_start() {
+    let (dir, _) = raw(&[0xc3, 0x90, 0xc3], "x86-64");
+    let mut child = raw_cli()
+        .arg("open")
+        .arg(dir.path().join("sample.bin"))
+        .env("XDG_STATE_HOME", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"seek 0x1001\ndisasm --stop-address 0x1002\nquit\n")
+        .unwrap();
+    let run = child.wait_with_output().unwrap();
+    assert!(run.status.success());
+    let output = std::str::from_utf8(&run.stdout).unwrap();
+    let scan: Value = serde_json::from_str(output.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(scan["instructions"].as_array().unwrap().len(), 1);
+    assert_eq!(scan["instructions"][0]["address"], 0x1001);
+    assert_eq!(scan["next_address"], 0x1002);
 }
 #[test]
 fn supported_decoders() {
@@ -215,7 +367,7 @@ fn persistent_project_isolates_content_and_annotations() {
     let (dir, _) = raw(&[0xb8, 7, 0, 0, 0, 0xc3], "x86-64");
     let path = dir.path().join("sample.bin");
     let db = dir.path().join("project.sqlite");
-    let mut shell = Command::new(env!("CARGO_BIN_EXE_rea"))
+    let mut shell = Command::new(env!("CARGO_BIN_EXE_vra"))
         .args([
             "open",
             path.to_str().unwrap(),
@@ -386,7 +538,7 @@ fn map_round_trip_and_limits() {
         ["--workers", "0"],
         ["--limit", "-2"],
     ] {
-        let o = Command::new(env!("CARGO_BIN_EXE_rea"))
+        let o = Command::new(env!("CARGO_BIN_EXE_vra"))
             .arg("info")
             .arg(&path)
             .args(args)

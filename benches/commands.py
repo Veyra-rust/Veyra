@@ -26,14 +26,14 @@ def sample(cmd):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rea", default="target/release/rea")
+    parser.add_argument("--vra", default="target/release/vra")
     parser.add_argument("--cc", default="clang")
     parser.add_argument("--samples", type=int, default=7)
     parser.add_argument("--functions", type=int, default=512)
     args = parser.parse_args()
     if min(args.samples, args.functions) <= 0:
         parser.error("samples and functions must be positive")
-    rea = str(Path(args.rea).resolve())
+    vra = str(Path(args.vra).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         source, binary = root / "bench.c", root / "fixture"
@@ -54,12 +54,12 @@ def main():
                 "peak_rss_bytes": max(x[1] for x in values), "latencies_ms": [x[0] for x in values]}
 
         for cmd in ("info", "sections", "symbols"):
-            measure(cmd, lambda i: [rea, cmd, binary])
+            measure(cmd, lambda i: [vra, cmd, binary])
         for n in (1, 2, 4):
-            measure(f"functions_{n}_workers", lambda i: [rea, "functions", binary, "--workers", str(n)])
-        measure("decompile_leaf", lambda i: [rea, "decompile", binary, "--function", "f0"])
-        measure("project_cold", lambda i: [rea, "functions", binary, "--project", root / f"p{i}.sqlite"])
-        measure("project_warm", lambda i: [rea, "functions", binary, "--project", root / f"p{i}.sqlite"])
+            measure(f"functions_{n}_workers", lambda i: [vra, "functions", binary, "--workers", str(n)])
+        measure("decompile_leaf", lambda i: [vra, "decompile", binary, "--function", "f0"])
+        measure("project_cold", lambda i: [vra, "functions", binary, "--project", root / f"p{i}.sqlite"])
+        measure("project_warm", lambda i: [vra, "functions", binary, "--project", root / f"p{i}.sqlite"])
         # Comparable symbol listing, including startup, parsing, formatting and output to /dev/null.
         if shutil.which("nm"):
             measure("nm_symbols", lambda i: ["nm", binary])

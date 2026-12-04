@@ -1,6 +1,6 @@
 # Command reference
 
-Use `rea COMMAND FILE [OPTIONS]` for a one-shot query. `rea open [FILE]` enters the shell. `rea help` and `rea --version` work without an image.
+Use `vra COMMAND FILE [OPTIONS]` for a one-shot query. `vra open [FILE]` enters the shell. `vra help` and `vra --version` work without an image.
 
 | Command | Result |
 | --- | --- |
@@ -13,7 +13,7 @@ Use `rea COMMAND FILE [OPTIONS]` for a one-shot query. `rea open [FILE]` enters 
 | strings | Printable ASCII runs in section data. The minimum length defaults to four. Values longer than 4096 bytes report their full length and a prefix |
 | relocations | Section relocations and available ELF dynamic relocations |
 | functions | Recorded and inferred starts, evidence, analyzed instruction counts and diagnostics |
-| disasm | Reachable instructions of the selected function. `--linear` follows adjacent bytes. `--source` adds DWARF locations |
+| disasm | Reachable instructions of the selected function. Either address bound or `--linear` selects sequential decoding. `--source` adds DWARF locations |
 | cfg, callgraph, xrefs | Blocks, typed edges, immediate dominators, natural loops, call sites and references to a symbol or address |
 | ir | Typed SSA and frame recovery. `--unoptimized` preserves the initial SSA form |
 | decompile | C-like pseudocode. JSON includes provenance for every rendered line and reverse indexes |
@@ -26,16 +26,35 @@ Use `--function`, `--symbol` or `--at` to select a recorded name, user name or i
 A FAT image defaults to the first slice in file order. Select a slice explicitly with `--arch`. A raw image needs both `--raw` and `--arch`. The default raw load address is zero. For relocatable object files, Veyra assigns disjoint, aligned analysis addresses. The sections report both these synthetic addresses and the original section addresses. File offsets refer to the entire input, including its universal header.
 
 ```sh
-rea slices ./universal
-rea disasm ./universal --arch x86-64 --function main
-rea disasm ./firmware.bin --raw --arch arm32 --base 0x8000 --linear --limit 12
-rea map ./program --file-offset 0x480
-rea xrefs ./program --symbol main --json
-rea disasm ./program --function main --source
-rea disasm ./program --function main --debug-file ./program.dSYM/Contents/Resources/DWARF/program
+vra slices ./universal
+vra disasm ./universal --arch x86-64 --function main
+vra disasm ./firmware.bin --raw --arch arm32 --base 0x8000 --linear --limit 12
+vra map ./program --file-offset 0x480
+vra xrefs ./program --symbol main --json
+vra disasm ./program --function main --source
+vra disasm ./program --function main --debug-file ./program.dSYM/Contents/Resources/DWARF/program
 ```
 
 The companion must carry a matching Mach-O UUID or ELF build ID. Source lookup uses linked virtual addresses. A missing line-table entry appears as null.
+
+### Disassemble an address range
+
+`vra FILE --start-address START --stop-address STOP` decodes consecutive instructions in the half-open virtual address range `[START, STOP)`. The file and flags may appear in either order. The explicit form is `vra disasm FILE --start-address START --stop-address STOP`. Both accept `--json`, decimal or hexadecimal addresses, and `--start-address=VALUE` and `--stop-address=VALUE`.
+
+This x86-64 fixture has a one-byte NOP at `0x1000`, a three-byte addition at `0x1001` and a return at `0x1004`. The first query prints the NOP and addition. The second starts at the raw entry point and reports where a one-instruction page ended.
+
+```sh
+mkdir -p build
+printf '\220\203\300\003\303' > build/range.bin
+vra --start-address 0x1000 --stop-address 0x1004 build/range.bin --raw --arch x86-64 --base 0x1000
+vra disasm build/range.bin --raw --arch x86-64 --base 0x1000 --stop-address 0x1004 --limit 1 --json
+```
+
+With only a start address, decoding continues within the starting executable section. With only a stop address, `--at`, `--function` or `--symbol` can supply the start. Otherwise Veyra uses the normal entry or shell seek address. An explicit stop must exceed the resolved start. Raw images use addresses relative to `--base`, and FAT images use addresses in the selected slice.
+
+Linear decoding continues past branches and returns. It ends at the first incomplete or undecodable instruction, the end of the starting file-backed executable section, the requested stop, or the instruction limit. Each returned instruction fits entirely inside the range. A valid query can return a partial or empty result.
+
+JSON includes `start_address`, `stop_address` (null if omitted), `next_address` (the first byte left unconsumed) and `stop_reason`. The reasons are `stop_address`, `undecodable`, `section_end` and `instruction_limit`. To page through a range, repeat the query with `--start-address` set to `next_address` when the reason is `instruction_limit`. A row filter affects the displayed instructions and preserves the scan cursor.
 
 ### Output and analysis limits
 
@@ -53,16 +72,16 @@ The companion must carry a matching Mach-O UUID or ELF build ID. Source lookup u
 ### Shell session
 
 ```text
-rea> open build/sample
-rea> seek add_three
-rea> disasm
-rea> rename increment_three
-rea> comment "Integer addition fixture"
-rea> decompile
-rea> xrefs increment_three
-rea> history
-rea> save
-rea> quit
+vra> open build/sample
+vra> seek add_three
+vra> disasm
+vra> rename increment_three
+vra> comment "Integer addition fixture"
+vra> decompile
+vra> xrefs increment_three
+vra> history
+vra> save
+vra> quit
 ```
 
 Completion covers commands, symbols and user names. Command highlighting honors `NO_COLOR`. Quote paths and comments containing spaces. `rename ADDRESS NAME` and `comment ADDRESS TEXT` also operate on an explicit address. Annotations are committed immediately. `save` persists the seek position. Interactive history is appended on shell exit.
@@ -70,14 +89,14 @@ Completion covers commands, symbols and user names. Command highlighting honors 
 A one-shot command uses a persistent project when given `--project FILE`. The shell defaults to `$XDG_STATE_HOME/veyra/analysis.sqlite`, falling back to `~/.local/state/veyra/analysis.sqlite`. History is stored alongside the default project. For a script, pipe commands to `open` or redirect a command file into stdin. Scripts stop on the first error.
 
 ```sh
-rea open build/sample --project build/sample.rea.sqlite <<'COMMANDS'
+vra open build/sample --project build/sample.vra.sqlite <<'COMMANDS'
 seek add_three
 comment "checked against sample.c"
 disasm --json
 save
 quit
 COMMANDS
-rea decompile build/sample --function add_three --project build/sample.rea.sqlite --cache-stats
+vra decompile build/sample --function add_three --project build/sample.vra.sqlite --cache-stats
 ```
 
 Use `set workers 4`, `set budget 16000` or `set format json` in the shell to persist an image-specific default. The shell restores saved settings on open. Options on individual analysis commands override the session defaults.

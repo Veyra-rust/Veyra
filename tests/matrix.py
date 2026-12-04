@@ -27,8 +27,8 @@ def run(*args):
     return subprocess.run(args, check=True, capture_output=True).stdout
 
 
-def inspect(rea, command, path, *flags):
-    return json.loads(run(rea, command, path, "--json", *flags))
+def inspect(vra, command, path, *flags):
+    return json.loads(run(vra, command, path, "--json", *flags))
 
 
 def eval_expr(expr, state, memory):
@@ -59,14 +59,17 @@ def eval_expr(expr, state, memory):
     return result & ((1 << bits) - 1)
 
 
-def verify_leaf(rea, path, arch, fmt, opt):
+def verify_leaf(vra, path, arch, fmt, opt):
     flags = ("--function", "add_three")
-    asm = inspect(rea, "disasm", path, *flags)["instructions"]
+    asm = inspect(vra, "disasm", path, *flags)["instructions"]
     assert asm and asm[-1]["flow"] == "return", (path, asm)
-    cfg = inspect(rea, "cfg", path, *flags)
+    start, end = asm[0]["address"], asm[-1]["address"] + asm[-1]["size"]
+    scan = inspect(vra, "disasm", path, "--start-address", hex(start), "--stop-address", hex(end))
+    assert scan["instructions"] == asm and scan["stop_reason"] == "stop_address", (path, scan)
+    cfg = inspect(vra, "cfg", path, *flags)
     assert len(cfg["blocks"]) == 1 and not cfg["diagnostics"], (path, cfg)
-    ir = inspect(rea, "ir", path, *flags)
-    pseudo = inspect(rea, "decompile", path, *flags)
+    ir = inspect(vra, "ir", path, *flags)
+    pseudo = inspect(vra, "decompile", path, *flags)
     assert pseudo["assembly_to_lines"] and ir["blocks"]
     nodes = ir["blocks"][0]["nodes"]
     for x in [0, 1, 7, 0x80000000, 0xfffffffe, 0xffffffff]:
@@ -87,11 +90,11 @@ def verify_leaf(rea, path, arch, fmt, opt):
 
 def main():
     opts = argparse.ArgumentParser()
-    opts.add_argument("--rea", default=str(ROOT / "target/debug/rea"))
+    opts.add_argument("--vra", default=str(ROOT / "target/debug/vra"))
     opts.add_argument("--cc", default=os.getenv("CC", "clang"))
     opts.add_argument("--require-linked", action="store_true")
     args = opts.parse_args()
-    rea = Path(args.rea).resolve()
+    vra = Path(args.vra).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         # Inspect a licensed third-party object from the decoder installed for this build.
@@ -102,7 +105,7 @@ def main():
             member = next(m for m in members if Path(m).name in ("cs.o", "cs.c.o"))
             obj = root / "capstone.o"
             obj.write_bytes(run("ar", "p", archive, member))
-            version = inspect(rea, "disasm", obj, "--function", "cs_version")
+            version = inspect(vra, "disasm", obj, "--function", "cs_version")
             assert version["instructions"] and not version["diagnostics"]
             print("Capstone's cs_version object passed")
         objects = {}
@@ -111,21 +114,21 @@ def main():
                 path = root / f"{triple}-{opt}.o"
                 run(args.cc, "-target", triple, f"-O{opt}", "-g", "-fno-stack-protector",
                     "-ffreestanding", "-c", SOURCE, "-o", path)
-                header = inspect(rea, "info", path)["header"]
+                header = inspect(vra, "info", path)["header"]
                 assert (header["format"], header["arch"]) == (fmt, arch), header
-                verify_leaf(rea, path, arch, fmt, opt)
-                assert inspect(rea, "strings", path, "--filter", "Veyra portable")
-                assert inspect(rea, "relocations", path)
+                verify_leaf(vra, path, arch, fmt, opt)
+                assert inspect(vra, "strings", path, "--filter", "Veyra portable")
+                assert inspect(vra, "relocations", path)
                 objects[triple] = path
         print("16 cross-compiled objects, 96 source/IR value comparisons passed")
         macho = root / "metadata.o"
         run(args.cc, "-target", "arm64-apple-macos11", "-c", ROOT / "tests/fixtures/metadata.m", "-o", macho)
-        metadata = inspect(rea, "metadata", macho)
+        metadata = inspect(vra, "metadata", macho)
         assert any(row.get("name") == "Meter" for row in metadata)
         assert any(row.get("name") == "value" for row in metadata)
         thumb = root / "thumb.o"
         run(args.cc, "-target", TARGETS[3][0], "-mthumb", "-O2", "-c", SOURCE, "-o", thumb)
-        verify_leaf(rea, thumb, "thumb", "Elf", 2)
+        verify_leaf(vra, thumb, "thumb", "Elf", 2)
         # FAT header with two naturally aligned Mach-O slices, independent of host lipo.
         import struct
         slices = [(0x1000007, 3, objects["x86_64-apple-darwin"].read_bytes()),
@@ -138,23 +141,28 @@ def main():
             data.extend(binary)
         fat = root / "fat"
         fat.write_bytes(data)
-        assert len(inspect(rea, "slices", fat)) == 2
-        assert inspect(rea, "info", fat, "--arch", "arm64")["header"]["slice"]["offset"] > 4096
+        assert len(inspect(vra, "slices", fat)) == 2
+        assert inspect(vra, "info", fat, "--arch", "arm64")["header"]["slice"]["offset"] > 4096
+        leaf = inspect(vra, "disasm", fat, "--arch", "arm64", "--function", "add_three")
+        first = leaf["instructions"][0]
+        scan = inspect(vra, "disasm", fat, "--arch", "arm64", "--start-address", hex(first["address"]),
+                       "--stop-address", hex(first["address"] + first["size"]))
+        assert scan["instructions"] == [first] and scan["stop_reason"] == "stop_address"
         print("Thumb, Objective-C records and universal Mach-O selection passed")
         if sys.platform == "darwin":
             library = root / "auth.dylib"
             run(args.cc, "-target", "arm64e-apple-macos14", "-dynamiclib", "-Wl,-fixup_chains",
                 ROOT / "tests/fixtures/auth.c", "-o", library)
-            auth = inspect(rea, "pac", library)
+            auth = inspect(vra, "pac", library)
             assert any(r["authentication"]["diversity"] == 0x1234 for r in auth)
             run(args.cc, "-dynamiclib", ROOT / "tests/fixtures/metadata.m", "-lobjc", "-o", library)
             assert any((r.get("resolved") or {}).get("name") == "Meter"
-                       for r in inspect(rea, "metadata", library))
+                       for r in inspect(vra, "metadata", library))
             if shutil.which("swiftc"):
                 run("swiftc", "-parse-as-library", "-emit-library", "-module-name", "VeyraFixture",
                     ROOT / "tests/fixtures/metadata.swift", "-o", library)
                 assert any((r.get("descriptor") or {}).get("name") == "SampleCounter"
-                           for r in inspect(rea, "metadata", library))
+                           for r in inspect(vra, "metadata", library))
             print("linked Apple runtime metadata and authenticated fixups passed")
         for tool in ("ld.lld", "lld-link"):
             linker = shutil.which(tool)
@@ -166,14 +174,14 @@ def main():
             out = root / tool
             if tool == "ld.lld":
                 run(linker, "-e", "entry", "-o", out, objects[TARGETS[0][0]])
-                lines = inspect(rea, "disasm", out, "--function", "add_three", "--source")
+                lines = inspect(vra, "disasm", out, "--function", "add_three", "--source")
                 assert any((i.get("source") or {}).get("line") for i in lines["instructions"])
-                verify_leaf(rea, out, "x86-64", "Elf", 2)
+                verify_leaf(vra, out, "x86-64", "Elf", 2)
             else:
                 run(linker, "/entry:entry", "/subsystem:console", "/nodefaultlib",
                     f"/out:{out}", objects[TARGETS[4][0]])
-                assert any(s["name"] == "add_three" for s in inspect(rea, "exports", out))
-                verify_leaf(rea, out, "x86-64", "Pe", 2)
+                assert any(s["name"] == "add_three" for s in inspect(vra, "exports", out))
+                verify_leaf(vra, out, "x86-64", "Pe", 2)
             print(f"{tool} linked fixture passed")
     return 0
 

@@ -1,6 +1,6 @@
 # Veyra
 
-Veyra is a Rust library and a terminal application named `rea` for static binary comprehension. Open a native executable, find a function, inspect its control flow and render source-mapped C-like pseudocode. The loader, graph analysis, SSA construction, optimization and renderer run in the process. A small C adapter translates Capstone 5 instruction details.
+Veyra is a Rust library and a terminal application named `vra` for static binary comprehension. Open a native executable, find a function, inspect its control flow and render source-mapped C-like pseudocode. The loader, graph analysis, SSA construction, optimization and renderer run in the process. A small C adapter translates Capstone 5 instruction details.
 
 ## Install
 
@@ -9,25 +9,33 @@ Use a Unix host with Rust 1.88 or newer, Cargo, a C compiler, pkg-config, Capsto
 ```sh
 pkg-config --modversion capstone sqlite3
 cargo install --locked --path .
-rea --version
+vra --version
 ```
 
-Cargo installs the executable into its configured binary directory, normally `~/.cargo/bin`. For a local build, run `cargo build --release --locked` and use `./target/release/rea`. On macOS, Homebrew supplies the native packages. On Linux, distributions with Capstone 4 or 6 can build the pinned 5.0.9 release using the commands in CI. [Pinned dependency build](.github/workflows/check.yml)
+Cargo installs the executable into its configured binary directory, normally `~/.cargo/bin`. For a local build, run `cargo build --release --locked` and use `./target/release/vra`. On macOS, Homebrew supplies the native packages. On Linux, distributions with Capstone 4 or 6 can build the pinned 5.0.9 release using the commands in CI. [Pinned dependency build](.github/workflows/check.yml)
 
 ## First session
 
 ```sh
 mkdir -p build
 cc -O1 -g tests/fixtures/sample.c -o build/sample
-rea info build/sample
-rea functions build/sample --filter add_three
-rea disasm build/sample --function add_three
-rea decompile build/sample --function add_three
-rea cfg build/sample --function accumulate --json
-rea open build/sample --project build/sample.rea.sqlite
+vra info build/sample
+vra functions build/sample --filter add_three
+vra disasm build/sample --function add_three
+vra decompile build/sample --function add_three
+vra cfg build/sample --function accumulate --json
+vra open build/sample --project build/sample.vra.sqlite
 ```
 
 On an Apple ARM64 build, `add_three` decodes as `add w0, w0, #3` followed by `ret`. The decompiler preserves the 32-bit addition and the architectural zero extension into X0. To trace a rendered line back to its instructions and SSA definitions, use `decompile --json`.
+
+For an agent or script that already has virtual addresses, pass the file and range directly. This example uses the addresses of `add_three` in the local ARM64 sample build. Use the addresses reported for your own image.
+
+```sh
+vra --start-address 0x100000460 --stop-address 0x100000468 build/sample --json
+```
+
+The start is inclusive and the stop is exclusive. JSON includes the instruction rows, the first unconsumed address and the reason decoding stopped. [Range syntax and a reproducible raw fixture](docs/CLI.md#disassemble-an-address-range)
 
 ## Capabilities
 
@@ -50,9 +58,9 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
-python3 tests/matrix.py --rea target/release/rea --require-linked
+python3 tests/matrix.py --vra target/release/vra --require-linked
 cargo bench --locked --bench stages
-python3 benches/commands.py --rea target/release/rea
+python3 benches/commands.py --vra target/release/vra
 ```
 
 The compiler matrix requires Clang with ARM, AArch64 and x86 targets. Full linked checks use `ld.lld` and `lld-link` on PATH. Darwin runs extra native metadata checks. The tests generate their own inputs in temporary directories.

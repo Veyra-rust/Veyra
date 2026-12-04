@@ -8,6 +8,7 @@
 | Decoding and recovery | Integrated Capstone 5 through a small C ABI. Added recursive and linear decoding, relocation-aware references, discovery, CFGs, dominators, post-dominators and natural loops |
 | IR and decompiler | Added width-aware integer, memory and flag operations, SSA and phi nodes, optimization, frame and argument recovery, structured pseudocode and bidirectional source mappings |
 | Projects and interface | Implemented versioned SQLite projects, warm layout and analysis loading, incremental writes, a configurable worker pool, cancellation, annotations, interactive navigation and scripts |
+| Agent CLI | Renamed the executable to `vra` and added one-shot virtual address ranges. Linear scans bound the byte slice before decoding and expose a JSON continuation address and stop reason |
 | Metadata and extensions | Added linked DWARF lines and companion identity checks, language records, Mach-O chained fixups, ARM64e authentication records, PE exports/unwind starts and a component registry |
 | Validation and profiling | Built and installed the executable, ran the Rust tests and cross-target compiler matrix, measured isolated stages and cold/warm CLI operation, and configured CI |
 
@@ -16,8 +17,9 @@
 Local validation used an Apple M4 on arm64 macOS, Apple Clang 21 and Capstone 5.0.9. The normal build uses Cargo with public, checksummed packages. The declared Rust minimum was separately tested with Rust 1.88.0.
 
 - Formatting, Clippy with warnings promoted to errors, debug tests and optimized compilation passed.
-- Four Rust unit tests and nineteen integration/regression tests cover decoder modes, graph properties, SSA joins, arithmetic width, opaque effects, stack slots, conditional and switch rendering, provenance, malformed input, content identity, SQLite migration, concurrent opens, cancellation-related limits, navigation and extension dispatch.
+- Four Rust unit tests and twenty-three integration/regression tests cover decoder modes, graph properties, SSA joins, arithmetic width, opaque effects, stack slots, conditional and switch rendering, provenance, malformed input, content identity, SQLite migration, concurrent opens, cancellation-related limits, navigation and extension dispatch. Range tests cover shorthand and explicit commands, partial instructions, section and instruction limits, invalid arguments and shell seek defaults.
 - The compiler matrix built sixteen objects at O0 and O2 across eight target triples. An independent evaluator compared the emitted leaf IR with six C input/output pairs per object, including unsigned overflow.
+- The matrix compared address-range output with known single-block functions across the compiled targets and verified selection of a single instruction in an ARM64 universal slice.
 - The matrix also inspected the installed Capstone archive’s compiled cs_version function.
 - Additional fixtures exercised Thumb decoding, FAT slice selection, linked ELF source lines, PE exports and analysis without a COFF symbol table.
 - On Darwin, linked fixtures validated Objective-C class names, a Swift nominal type descriptor and ARM64e chained-pointer diversity. A matching dSYM supplied original C line and column information.
