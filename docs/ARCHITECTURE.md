@@ -1,0 +1,83 @@
+# Architecture
+
+The `veyra` crate owns the image model and analysis algorithms. `rea` parses a command, opens an engine and dispatches a query. The interactive shell uses the same query, address resolution and rendering functions.
+
+| Module | Responsibility |
+| --- | --- |
+| image, headers, discovery | Map the file, select a slice, normalize addresses, seed functions from recorded metadata |
+| metadata, runtime | Inspect format-specific records, resolve selected language descriptors, look up DWARF lines |
+| decode, native/decoder.c | Own one Capstone handle and reusable instruction slot per decoder. Translate C unions into typed Rust operands |
+| analysis, graph | Follow the reachable instructions, form blocks, classify edges, compute graph properties |
+| ir, frame, types | Lift scalar semantics, rename values, track machine effects, infer entry-relative stack offsets and parameter evidence |
+| render | Reconstruct supported control structures and retain line provenance |
+| engine, components | Register components, schedule function batches, index references and manage cache reuse |
+| project | Store versioned image state, annotations and bounded derived records in SQLite |
+| cli, shell | Dispatch queries, format rows, manage terminal editing, completion and persistent history |
+
+## Image lifetime and addresses
+
+The mapping is read-only. The input file must remain unmodified for its lifetime. The `object` crate reads format structures from borrowed slices. Owned layout records hold stable section, symbol and relocation metadata. A sorted executable-section index resolves instruction bytes with a binary search. Short sections expose their available file-backed prefix where the container remains parseable. Unavailable metadata can produce diagnostics or a load error.
+
+Each section retains its original address, analysis address, file offset and two lengths. This keeps zero-filled memory distinct from mapped bytes. Relocatable ELF, Mach-O and COFF sections are placed into disjoint analysis ranges according to alignment. Symbols are translated through their defining sections. The file-offset origin for a universal image is the start of the entire file.
+
+## Recovery and evidence
+
+Seeds include entry points, text symbols, Mach-O function starts, linked DWARF frame descriptions and x64 PE runtime function records where available. Executable exports and direct calls are labeled as candidates. Traversal stays within the section, the next recorded start and an available symbol extent. Calls add references and possible whole-image work items. They also have a local fallthrough. Encountering a relocation in an instruction clears its encoded immediate destination and preserves the link symbol.
+
+The walker queues branch destinations and records leaders before grouping instructions. This splits blocks at backward targets discovered after their first decode. A target inside another instruction, an undecodable byte and a traversal limit produce diagnostics. An indirect branch can retain an unknown target. The graph layer uses compact integer indices, iterative DFS and immediate-dominator intersection in reverse postorder. The reverse graph has a synthetic exit. Natural loops are recovered from edges whose destination dominates their source. Post-dominance is relative to modeled exits.
+
+## Lifting, SSA and rendering
+
+Each lifted operation carries an instruction address and a stable per-instruction ID. Bit-vector widths represent scalar machine values. Zero-width state represents flags or memory tokens. Memory reads consume an address and a memory version. Stores produce a new memory version. Subregister reads truncate explicitly. Supported architectural zero-extension writes define the corresponding full register.
+
+The SSA builder assigns static names to definitions and block-entry phi values. Incoming values are identified by predecessor address. A back edge to the function entry also merges an explicit incoming machine state. Unknown instructions consume the tracked state and define fresh opaque outputs. ABI call clobbers use the selected convention. Raw-image conventions are inferred defaults.
+
+The default pass sequence propagates constants and copies, folds fixed-width expressions, simplifies identities and redundant phis, normalizes conditional edges and removes dead scalar definitions. Loads, stores, calls, traps, opaque effects and return observations are retained. Provenance follows folded and substituted values. The eliminated-node table records instructions that lost a standalone IR definition.
+
+Frame recovery computes affine offsets relative to the incoming stack pointer. Conflicting values join to unknown. An observed slot includes its offset, access width and read/write sites. Incoming argument registers carry width and address-use evidence. These are candidates for understanding an ABI, and original source declarations can require debug or user input.
+
+The renderer recognizes two-arm diamonds, simple natural-loop shapes and equality-dispatch chains. Other blocks retain explicit labels. Each line has its instruction addresses and IR IDs. The reverse indexes use one-based output line numbers. An empty line list represents an instruction whose effects have no remaining source line.
+
+## Storage and performance
+
+A persistent project identifies a file by SHA-256 and includes the selected architecture, raw mode and base address in its image identity. Each open verifies the content hash. A warm open can deserialize the layout and reuse completed function, IR and index records. Inspection-only opens without a project skip the hash.
+
+Stage revisions and traversal settings participate in cache keys. Component sets have a separate revision. Renames and comments are applied as presentation data. SQLite transactions cover migrations, annotations and incremental batches. Concurrent readers and writers use SQLite locking and a busy timeout. The cache keeps up to 128 MiB of serialized payload across images, evicting oldest records. Individual derived records larger than 16 MiB bypass persistence. Annotations and settings have independent tables.
+
+Workers share the mapped image and own their decoder instances. The engine sorts results after parallel work. It checks cancellation during traversal and graph processing, bounds the number of instructions, blocks' SSA state, loop memberships and indexed records, and commits completed cache batches. Limits constrain analysis work and payload sizes. Allocator overhead and operating-system file cache are measured separately through process RSS.
+
+## Registering components
+
+Construct `Components::default()`, replace the desired components, give the configuration a distinct revision and pass it to `Engine::with_components`. The following library example registers a metadata query. A custom front end can dispatch that command through `cli::query`.
+
+```rust
+use serde_json::{json, Value};
+use veyra::{components::Components, image::Image, metadata::MetadataParser, Result};
+
+struct SectionCount;
+
+impl MetadataParser for SectionCount {
+    fn inspect(&self, image: &Image) -> Result<Value> {
+        Ok(json!({ "sections": image.sections.len() }))
+    }
+}
+
+let mut components = Components {
+    revision: "section-count-v1".into(),
+    ..Components::default()
+};
+components.metadata.insert("section-count".into(), Box::new(SectionCount));
+```
+
+| Extension | Registration and contract |
+| --- | --- |
+| Loader | Replace `components.loader`. Consume the read-only mapping and return a checked `Image` via `Image::from_layout`. Sort symbols by address and name |
+| Decoder | Register an architecture name in `components.decoders`. The factory produces a decoder for one worker. Return an instruction at the requested PC or a decode failure |
+| Lifter | Replace `components.lifter`. Emit source-tagged nodes, unique local IDs and explicit effects. Use an opaque node for unsupported semantics |
+| Calling convention | Set `components.convention` to a selector for architecture and format. Supply argument registers, a result register and volatile registers with `Abi` |
+| Transform | Implement `Pass` and insert it in `components.passes`. Preserve definition/use relationships, bit widths, effects and origin IDs |
+| Metadata | Register a named `MetadataParser`. Borrow the image during a query |
+| Renderer | Replace `components.renderer`. Map output lines back to assembly and IR |
+| Storage | Set `components.storage` to a factory returning `ProjectStore`. Implement bounded cache reads, batch writes, settings and annotation operations |
+
+The extension boundary is a compiled Rust API. Source compatibility is tracked by crate version. The default executable ships the built-in command catalog. The integration suite demonstrates dispatching a custom backend and metadata parser.

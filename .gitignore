@@ -1,0 +1,6 @@
+/target/
+/build/
+/.rea/
+*.rea.sqlite*
+*.rea-history
+__pycache__/

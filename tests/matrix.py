@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Compile self-authored fixtures and compare their machine analysis with known C behavior."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "tests/fixtures/portable.c"
+TARGETS = [
+    ("x86_64-unknown-linux-gnu", "x86-64", "Elf"),
+    ("i386-unknown-linux-gnu", "x86", "Elf"),
+    ("aarch64-unknown-linux-gnu", "arm64", "Elf"),
+    ("armv7-unknown-linux-gnueabihf", "arm32", "Elf"),
+    ("x86_64-pc-windows-msvc", "x86-64", "Coff"),
+    ("x86_64-apple-darwin", "x86-64", "MachO"),
+    ("arm64-apple-darwin", "arm64", "MachO"),
+    ("arm64e-apple-ios14", "arm64e", "MachO"),
+]
+
+
+def run(*args):
+    return subprocess.run(args, check=True, capture_output=True).stdout
+
+
+def inspect(rea, command, path, *flags):
+    return json.loads(run(rea, command, path, "--json", *flags))
+
+
+def eval_expr(expr, state, memory):
+    op, args, bits = expr["op"], expr["args"], expr["bits"]
+    if op == "value":
+        return state[args]
+    if op == "constant":
+        return args
+    assert op == "apply", expr
+    name, inputs = args
+    if name == "load":
+        return memory[eval_expr(inputs[1], state, memory)]
+    if name == "store":
+        address = eval_expr(inputs[1], state, memory)
+        memory[address] = eval_expr(inputs[2], state, memory)
+        return 0
+    if name.startswith("flags_"):
+        return 0  # These leaf fixtures never consume flags.
+    values = [eval_expr(x, state, memory) for x in inputs]
+    if name in ("trunc", "zext"):
+        result = values[0]
+    elif name == "add":
+        result = sum(values)
+    elif name == "sub":
+        result = values[0] - values[1]
+    else:
+        raise AssertionError(expr)
+    return result & ((1 << bits) - 1)
+
+
+def verify_leaf(rea, path, arch, fmt, opt):
+    flags = ("--function", "add_three")
+    asm = inspect(rea, "disasm", path, *flags)["instructions"]
+    assert asm and asm[-1]["flow"] == "return", (path, asm)
+    cfg = inspect(rea, "cfg", path, *flags)
+    assert len(cfg["blocks"]) == 1 and not cfg["diagnostics"], (path, cfg)
+    ir = inspect(rea, "ir", path, *flags)
+    pseudo = inspect(rea, "decompile", path, *flags)
+    assert pseudo["assembly_to_lines"] and ir["blocks"]
+    nodes = ir["blocks"][0]["nodes"]
+    for x in [0, 1, 7, 0x80000000, 0xfffffffe, 0xffffffff]:
+        state = dict(rax_in=0x12345678, x0_in=x, r0_in=x, rdi_in=x, rcx_in=x, esp_in=0x8000,
+                     rsp_in=0x8000, sp_in=0x8000, rbp_in=0, ebp_in=0,
+                     memory_in=0, flags_in=0, r11_in=0, lr_in=0, x29_in=0, x30_in=0)
+        memory = {0x8004: x}
+        result = None
+        for n in nodes:
+            assert n["kind"] != "opaque", (arch, fmt, opt, n)
+            value = eval_expr(n["expr"], state, memory)
+            if n["dest"]:
+                state[n["dest"]] = value
+            if n["kind"] == "return":
+                result = value
+        assert result == (x + 3) & 0xffffffff, (arch, fmt, opt, x, result)
+
+
+def main():
+    opts = argparse.ArgumentParser()
+    opts.add_argument("--rea", default=str(ROOT / "target/debug/rea"))
+    opts.add_argument("--cc", default=os.getenv("CC", "clang"))
+    opts.add_argument("--require-linked", action="store_true")
+    args = opts.parse_args()
+    rea = Path(args.rea).resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        # Inspect a licensed third-party object from the decoder installed for this build.
+        libdir = Path(run("pkg-config", "--variable=libdir", "capstone").decode().strip())
+        archive = libdir / "libcapstone.a"
+        if archive.is_file():
+            members = run("ar", "t", archive).decode().splitlines()
+            member = next(m for m in members if Path(m).name in ("cs.o", "cs.c.o"))
+            obj = root / "capstone.o"
+            obj.write_bytes(run("ar", "p", archive, member))
+            version = inspect(rea, "disasm", obj, "--function", "cs_version")
+            assert version["instructions"] and not version["diagnostics"]
+            print("Capstone's cs_version object passed")
+        objects = {}
+        for triple, arch, fmt in TARGETS:
+            for opt in (0, 2):
+                path = root / f"{triple}-{opt}.o"
+                run(args.cc, "-target", triple, f"-O{opt}", "-g", "-fno-stack-protector",
+                    "-ffreestanding", "-c", SOURCE, "-o", path)
+                header = inspect(rea, "info", path)["header"]
+                assert (header["format"], header["arch"]) == (fmt, arch), header
+                verify_leaf(rea, path, arch, fmt, opt)
+                assert inspect(rea, "strings", path, "--filter", "Veyra portable")
+                assert inspect(rea, "relocations", path)
+                objects[triple] = path
+        print("16 cross-compiled objects, 96 source/IR value comparisons passed")
+        macho = root / "metadata.o"
+        run(args.cc, "-target", "arm64-apple-macos11", "-c", ROOT / "tests/fixtures/metadata.m", "-o", macho)
+        metadata = inspect(rea, "metadata", macho)
+        assert any(row.get("name") == "Meter" for row in metadata)
+        assert any(row.get("name") == "value" for row in metadata)
+        thumb = root / "thumb.o"
+        run(args.cc, "-target", TARGETS[3][0], "-mthumb", "-O2", "-c", SOURCE, "-o", thumb)
+        verify_leaf(rea, thumb, "thumb", "Elf", 2)
+        # FAT header with two naturally aligned Mach-O slices, independent of host lipo.
+        import struct
+        slices = [(0x1000007, 3, objects["x86_64-apple-darwin"].read_bytes()),
+                  (0x100000c, 0, objects["arm64-apple-darwin"].read_bytes())]
+        data = bytearray(4096)
+        struct.pack_into(">II", data, 0, 0xcafebabe, 2)
+        for i, (cpu, subtype, binary) in enumerate(slices):
+            data.extend(bytes((-len(data)) % 4096))
+            struct.pack_into(">IIIII", data, 8+20*i, cpu, subtype, len(data), len(binary), 12)
+            data.extend(binary)
+        fat = root / "fat"
+        fat.write_bytes(data)
+        assert len(inspect(rea, "slices", fat)) == 2
+        assert inspect(rea, "info", fat, "--arch", "arm64")["header"]["slice"]["offset"] > 4096
+        print("Thumb, Objective-C records and universal Mach-O selection passed")
+        if sys.platform == "darwin":
+            library = root / "auth.dylib"
+            run(args.cc, "-target", "arm64e-apple-macos14", "-dynamiclib", "-Wl,-fixup_chains",
+                ROOT / "tests/fixtures/auth.c", "-o", library)
+            auth = inspect(rea, "pac", library)
+            assert any(r["authentication"]["diversity"] == 0x1234 for r in auth)
+            run(args.cc, "-dynamiclib", ROOT / "tests/fixtures/metadata.m", "-lobjc", "-o", library)
+            assert any((r.get("resolved") or {}).get("name") == "Meter"
+                       for r in inspect(rea, "metadata", library))
+            if shutil.which("swiftc"):
+                run("swiftc", "-parse-as-library", "-emit-library", "-module-name", "VeyraFixture",
+                    ROOT / "tests/fixtures/metadata.swift", "-o", library)
+                assert any((r.get("descriptor") or {}).get("name") == "SampleCounter"
+                           for r in inspect(rea, "metadata", library))
+            print("linked Apple runtime metadata and authenticated fixups passed")
+        for tool in ("ld.lld", "lld-link"):
+            linker = shutil.which(tool)
+            if not linker:
+                if args.require_linked:
+                    raise RuntimeError(f"missing {tool}")
+                print(f"skipped linked fixture for {tool}")
+                continue
+            out = root / tool
+            if tool == "ld.lld":
+                run(linker, "-e", "entry", "-o", out, objects[TARGETS[0][0]])
+                lines = inspect(rea, "disasm", out, "--function", "add_three", "--source")
+                assert any((i.get("source") or {}).get("line") for i in lines["instructions"])
+                verify_leaf(rea, out, "x86-64", "Elf", 2)
+            else:
+                run(linker, "/entry:entry", "/subsystem:console", "/nodefaultlib",
+                    f"/out:{out}", objects[TARGETS[4][0]])
+                assert any(s["name"] == "add_three" for s in inspect(rea, "exports", out))
+                verify_leaf(rea, out, "x86-64", "Pe", 2)
+            print(f"{tool} linked fixture passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

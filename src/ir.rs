@@ -1,0 +1,1217 @@
+//! Bit-vector expressions and effect-aware, register/memory SSA.
+use crate::{
+    Result,
+    analysis::{Function, checkpoint},
+    decode::{Arg, Flow, Instruction, Operand},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Expr {
+    pub bits: u16,
+    #[serde(flatten)]
+    pub term: Term,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", content = "args", rename_all = "snake_case")]
+pub enum Term {
+    Constant(u64),
+    Register(String),
+    Value(String),
+    Apply(String, Vec<Expr>),
+    Unknown(String),
+}
+impl Expr {
+    fn reg(s: &str, bits: u16) -> Self {
+        Self {
+            bits,
+            term: Term::Register(s.into()),
+        }
+    }
+    fn c(v: u64, bits: u16) -> Self {
+        Self {
+            bits,
+            term: Term::Constant(v & mask(bits)),
+        }
+    }
+    fn op(s: &str, bits: u16, args: Vec<Self>) -> Self {
+        Self {
+            bits,
+            term: Term::Apply(s.into(), args),
+        }
+    }
+    fn unknown(s: &str, bits: u16) -> Self {
+        Self {
+            bits,
+            term: Term::Unknown(s.into()),
+        }
+    }
+    fn cast(self, bits: u16) -> Self {
+        if self.bits == bits {
+            self
+        } else {
+            let op = if bits > self.bits { "zext" } else { "trunc" };
+            Self::op(op, bits, vec![self])
+        }
+    }
+    pub fn walk(&self, f: &mut impl FnMut(&Expr)) {
+        f(self);
+        if let Term::Apply(_, a) = &self.term {
+            for x in a {
+                x.walk(f)
+            }
+        }
+    }
+}
+fn mask(w: u16) -> u64 {
+    if w >= 64 { u64::MAX } else { (1u64 << w) - 1 }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Node {
+    pub id: String,
+    pub sources: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<String>,
+    pub kind: String,
+    pub dest: Option<String>,
+    pub expr: Expr,
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incoming: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IrBlock {
+    pub edges: Vec<crate::analysis::Edge>,
+    pub address: u64,
+    pub nodes: Vec<Node>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Program {
+    pub entry: u64,
+    pub convention: String,
+    pub signature: crate::types::Signature,
+    pub frame: crate::frame::Frame,
+    pub arguments: Vec<String>,
+    pub stack_accesses: Vec<StackAccess>,
+    pub blocks: Vec<IrBlock>,
+    pub eliminated: BTreeMap<String, Vec<u64>>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialOrd, Ord, PartialEq, Eq)]
+pub struct StackAccess {
+    pub base: String,
+    pub displacement: i64,
+    pub bits: u16,
+    pub instruction: u64,
+}
+pub trait CallingConvention {
+    fn arguments(&self) -> &[&str];
+    fn result(&self) -> &str;
+}
+#[derive(Clone, Copy)]
+pub struct Abi {
+    pub volatile: Option<&'static [&'static str]>,
+    pub name: &'static str,
+    pub args: &'static [&'static str],
+    pub ret: &'static str,
+}
+impl CallingConvention for Abi {
+    fn arguments(&self) -> &[&str] {
+        self.args
+    }
+    fn result(&self) -> &str {
+        self.ret
+    }
+}
+impl Abi {
+    pub fn select(arch: &str, format: &str) -> Self {
+        let (name, args, ret): (_, &[_], _) = match arch {
+            "x86-64" if format == "Pe" || format == "Coff" => {
+                ("Microsoft x64", &["rcx", "rdx", "r8", "r9"], "rax")
+            }
+            "x86-64" => (
+                "System V AMD64",
+                &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+                "rax",
+            ),
+            "arm64" | "arm64e" => (
+                "AAPCS64 integer registers",
+                &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+                "x0",
+            ),
+            "arm32" | "thumb" => ("AAPCS32 integer registers", &["r0", "r1", "r2", "r3"], "r0"),
+            _ => ("x86 stack ABI (variant unknown)", &[], "eax"),
+        };
+        Self {
+            name,
+            args,
+            ret,
+            volatile: None,
+        }
+    }
+}
+struct Context<'a> {
+    arch: &'a str,
+    bits: u16,
+    abi: Abi,
+}
+impl Context<'_> {
+    fn x86(&self) -> bool {
+        self.arch.starts_with("x86")
+    }
+    fn alias(&self, name: &str) -> Option<(String, u16)> {
+        if self.arch.starts_with("arm64") {
+            let (root, w) = match name {
+                "fp" => ("x29".into(), 64),
+                "lr" => ("x30".into(), 64),
+                "sp" | "xzr" => (name.into(), 64),
+                "wsp" => ("sp".into(), 32),
+                "wzr" => ("xzr".into(), 32),
+                _ => {
+                    let n = name.get(1..)?.parse::<u8>().ok()?;
+                    if n > 30 {
+                        return None;
+                    }
+                    match name.as_bytes()[0] {
+                        b'x' => (name.into(), 64),
+                        b'w' => (format!("x{n}"), 32),
+                        _ => return None,
+                    }
+                }
+            };
+            return Some((root, w));
+        }
+        if self.x86() {
+            for (wide, low) in [
+                ("rax", "eax"),
+                ("rbx", "ebx"),
+                ("rcx", "ecx"),
+                ("rdx", "edx"),
+                ("rsi", "esi"),
+                ("rdi", "edi"),
+                ("rsp", "esp"),
+                ("rbp", "ebp"),
+            ] {
+                if name == wide && self.bits == 64 {
+                    return Some((wide.into(), 64));
+                }
+                if name == low {
+                    return Some((if self.bits == 64 { wide } else { low }.into(), 32));
+                }
+            }
+            if self.bits == 64 {
+                let n = name
+                    .strip_prefix('r')?
+                    .trim_end_matches('d')
+                    .parse::<u8>()
+                    .ok()?;
+                if (8..=15).contains(&n) {
+                    return Some((format!("r{n}"), if name.ends_with('d') { 32 } else { 64 }));
+                }
+            }
+            return None;
+        }
+        match name {
+            "sp" | "lr" | "fp" | "ip" => Some((
+                match name {
+                    "fp" => "r11",
+                    "ip" => "r12",
+                    _ => name,
+                }
+                .into(),
+                32,
+            )),
+            _ if name
+                .strip_prefix('r')
+                .and_then(|n| n.parse::<u8>().ok())
+                .is_some_and(|v| v < 13) =>
+            {
+                Some((name.into(), 32))
+            }
+            _ => None,
+        }
+    }
+    fn read(&self, name: &str) -> Option<Expr> {
+        let (root, w) = self.alias(name)?;
+        Some(if root == "xzr" {
+            Expr::c(0, w)
+        } else {
+            Expr::reg(&root, self.bits).cast(w)
+        })
+    }
+    fn addr(&self, a: &Arg, i: &Instruction) -> Option<Expr> {
+        let Arg::Mem {
+            base,
+            index,
+            scale,
+            displacement,
+            segment,
+        } = a
+        else {
+            return None;
+        };
+        if !segment.is_empty() {
+            return None;
+        }
+        let mut x = if base == "rip" {
+            Expr::c(i.end(), self.bits)
+        } else if base.is_empty() {
+            Expr::c(0, self.bits)
+        } else {
+            self.read(base)?
+        };
+        if !index.is_empty() {
+            let y = self.read(index)?;
+            x = Expr::op(
+                "add",
+                self.bits,
+                vec![
+                    x,
+                    Expr::op("mul", self.bits, vec![y, Expr::c(*scale as u64, self.bits)]),
+                ],
+            )
+        }
+        if *displacement != 0 {
+            x = Expr::op(
+                "add",
+                self.bits,
+                vec![x, Expr::c(*displacement as u64, self.bits)],
+            )
+        }
+        Some(x)
+    }
+    fn val(&self, o: &Operand, w: u16, i: &Instruction) -> Option<Expr> {
+        Some(match &o.arg {
+            Arg::Reg { name } => self.read(name)?.cast(w),
+            Arg::Imm { value } => Expr::c(*value as u64, w),
+            Arg::Mem { .. } => Expr::op(
+                "load",
+                w,
+                vec![Expr::reg("memory", 0), self.addr(&o.arg, i)?],
+            ),
+            _ => return None,
+        })
+    }
+}
+fn raw_node(i: &Instruction, n: usize, kind: &str, dest: Option<String>, expr: Expr) -> Node {
+    Node {
+        id: format!("i{:x}_{n}", i.address),
+        sources: vec![i.address],
+        origins: vec![],
+        kind: kind.into(),
+        dest,
+        expr,
+        text: None,
+        incoming: vec![],
+        outputs: vec![],
+    }
+}
+pub trait Lifter {
+    fn lift(&self, i: &Instruction, arch: &str, abi: &Abi) -> Vec<Node>;
+}
+pub struct ScalarLifter;
+impl Lifter for ScalarLifter {
+    fn lift(&self, i: &Instruction, arch: &str, abi: &Abi) -> Vec<Node> {
+        let c = Context {
+            arch,
+            bits: if arch.contains("64") { 64 } else { 32 },
+            abi: *abi,
+        };
+        scalar(i, &c).unwrap_or_else(|| {
+            let mut n = raw_node(
+                i,
+                0,
+                "opaque",
+                None,
+                Expr::unknown("unmodeled machine effects", 0),
+            );
+            n.text = Some(format!("{} {}", i.mnemonic, i.arguments));
+            vec![n]
+        })
+    }
+}
+fn condition(i: &Instruction, c: &Context) -> Expr {
+    let m = i.mnemonic.as_str();
+    let first = i.operands.first().and_then(|o| {
+        if let Arg::Reg { name } = &o.arg {
+            c.read(name)
+        } else {
+            None
+        }
+    });
+    if let Some(r) = first {
+        let w = r.bits;
+        if matches!(m, "cbz" | "cbnz") {
+            return Expr::op(
+                if m == "cbz" { "eq" } else { "ne" },
+                1,
+                vec![r, Expr::c(0, w)],
+            );
+        }
+        if matches!(m, "tbz" | "tbnz")
+            && let Some(Arg::Imm { value }) = i.operands.get(1).map(|o| &o.arg)
+        {
+            return Expr::op(m, 1, vec![r, Expr::c(*value as u64, w)]);
+        }
+    }
+    let cc = match m.trim_start_matches("b.").trim_start_matches('j') {
+        "eq" | "e" | "z" => "eq",
+        "ne" | "nz" => "ne",
+        "lt" | "l" => "slt",
+        "le" => "sle",
+        "gt" | "g" => "sgt",
+        "ge" => "sge",
+        "b" | "lo" | "cc" => "ult",
+        "be" | "ls" => "ule",
+        "a" | "hi" => "ugt",
+        "ae" | "hs" | "cs" => "uge",
+        "s" | "mi" => "negative",
+        "ns" | "pl" => "nonnegative",
+        _ => return Expr::unknown(m, 1),
+    };
+    Expr::op(&format!("cc_{cc}"), 1, vec![Expr::reg("flags", 0)])
+}
+fn stack_instruction(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
+    let ops = &i.operands;
+    let mut out = vec![];
+    let sp = if c.x86() {
+        if c.bits == 64 { "rsp" } else { "esp" }
+    } else {
+        "sp"
+    };
+    let stack = || Expr::reg(sp, c.bits);
+    let add =
+        |base: Expr, off: i64| Expr::op("add", c.bits, vec![base, Expr::c(off as u64, c.bits)]);
+    let store =
+        |addr: Expr, value: Expr| Expr::op("store", 0, vec![Expr::reg("memory", 0), addr, value]);
+    let load = |addr: Expr, w: u16| Expr::op("load", w, vec![Expr::reg("memory", 0), addr]);
+    let mut put = |kind: &str, dst: &str, e: Expr| {
+        out.push(raw_node(i, out.len(), kind, Some(dst.into()), e));
+    };
+    let step = i64::from(c.bits / 8);
+    if c.x86() && !i.modified && ops.len() == 1 && ops[0].width == c.bits {
+        match i.mnemonic.as_str() {
+            "push" => {
+                let v = c.val(&ops[0], c.bits, i)?;
+                put("store", "memory", store(add(stack(), -step), v));
+                put("assign", sp, add(stack(), -step));
+            }
+            "pop" => {
+                let Arg::Reg { name } = &ops[0].arg else {
+                    return None;
+                };
+                let (root, w) = c.alias(name)?;
+                if root == sp || w != c.bits {
+                    return None;
+                }
+                put("assign", &root, load(stack(), w));
+                put("assign", sp, add(stack(), step));
+            }
+            _ => return None,
+        }
+        return Some(out);
+    }
+    if matches!(c.arch, "arm32" | "thumb")
+        && !i.modified
+        && matches!(i.mnemonic.as_str(), "push" | "pop")
+        && !ops.is_empty()
+    {
+        let count = ops.len() as i64;
+        let push = i.mnemonic == "push";
+        for (j, op) in ops.iter().enumerate() {
+            let Arg::Reg { name } = &op.arg else {
+                return None;
+            };
+            if name == "sp" {
+                return None;
+            }
+            let off = (j as i64 - if push { count } else { 0 }) * 4;
+            if push {
+                put("store", "memory", store(add(stack(), off), c.read(name)?));
+            } else if name == "pc" {
+                put("assign", "return_target", load(add(stack(), off), 32));
+            } else {
+                let (dst, _) = c.alias(name)?;
+                put("assign", &dst, load(add(stack(), off), 32));
+            }
+        }
+        put(
+            "assign",
+            sp,
+            add(stack(), if push { -count * 4 } else { count * 4 }),
+        );
+        if i.flow == Flow::Return {
+            out.push(raw_node(
+                i,
+                out.len(),
+                "return",
+                None,
+                Expr::reg(c.abi.result(), c.bits),
+            ));
+        }
+        return Some(out);
+    }
+    if !c.arch.starts_with("arm64")
+        || !matches!(i.mnemonic.as_str(), "ldp" | "stp")
+        || ops.len() < 3
+        || ops.iter().any(|p| p.modified)
+    {
+        return None;
+    }
+    let Arg::Reg { name: a } = &ops[0].arg else {
+        return None;
+    };
+    let Arg::Reg { name: b } = &ops[1].arg else {
+        return None;
+    };
+    let (ra, wa) = c.alias(a)?;
+    let (rb, wb) = c.alias(b)?;
+    if wa != wb {
+        return None;
+    }
+    let Arg::Mem {
+        base,
+        index,
+        displacement,
+        ..
+    } = &ops[2].arg
+    else {
+        return None;
+    };
+    if !index.is_empty() {
+        return None;
+    }
+    let (base, _) = c.alias(base)?;
+    if i.writeback != 0 && (base == ra || base == rb) {
+        return None;
+    }
+    let delta = if i.writeback == 2 {
+        let Arg::Imm { value } = &ops.get(3)?.arg else {
+            return None;
+        };
+        *value
+    } else {
+        *displacement
+    };
+    let loc = || {
+        add(
+            Expr::reg(&base, c.bits),
+            if i.writeback == 2 { 0 } else { *displacement },
+        )
+    };
+    if i.mnemonic == "stp" {
+        put("store", "memory", store(loc(), c.read(a)?));
+        put(
+            "store",
+            "memory",
+            store(add(loc(), i64::from(wa / 8)), c.read(b)?),
+        );
+    } else {
+        if ra == rb || ra == base || rb == base || ra == "xzr" || rb == "xzr" {
+            return None;
+        }
+        put("assign", &ra, load(loc(), wa).cast(c.bits));
+        put(
+            "assign",
+            &rb,
+            load(add(loc(), i64::from(wa / 8)), wa).cast(c.bits),
+        );
+    }
+    if i.writeback != 0 {
+        put("assign", &base, add(Expr::reg(&base, c.bits), delta))
+    }
+    Some(out)
+}
+
+fn scalar(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
+    let m = i.mnemonic.as_str();
+    let ops = &i.operands;
+    if i.relocation.is_none()
+        && let Some(nodes) = stack_instruction(i, c)
+    {
+        return Some(nodes);
+    }
+    if m.starts_with("loop")
+        || m == "xbegin"
+        || (i.flow == Flow::Conditional
+            && matches!(c.arch, "arm32" | "thumb")
+            && !m.starts_with('b')
+            && !m.starts_with("cb"))
+    {
+        let mut effect = raw_node(
+            i,
+            0,
+            "opaque",
+            None,
+            Expr::unknown("conditional instruction effects", 0),
+        );
+        effect.text = Some(format!("{} {}", i.mnemonic, i.arguments));
+        return Some(vec![
+            effect,
+            raw_node(
+                i,
+                1,
+                "branch",
+                None,
+                Expr::unknown("machine branch predicate", 1),
+            ),
+        ]);
+    }
+    if i.flow == Flow::Call && i.modified && matches!(c.arch, "arm32" | "thumb") {
+        return None;
+    }
+    match i.flow {
+        Flow::Return => {
+            let mut n = raw_node(i, 0, "return", None, Expr::reg(c.abi.result(), c.bits));
+            n.text = Some("ABI return register, result type unknown".into());
+            if matches!(m, "retaa" | "retab") {
+                let mut guard = raw_node(
+                    i,
+                    0,
+                    "guard",
+                    None,
+                    Expr::unknown("authenticated return", 1),
+                );
+                guard.text = Some(m.into());
+                n.id = format!("i{:x}_1", i.address);
+                return Some(vec![guard, n]);
+            }
+            return Some(vec![n]);
+        }
+        Flow::Call => {
+            let mut n = raw_node(i, 0, "call", None, Expr::unknown("ABI call effects", 0));
+            n.text = Some(i.relocation.clone().unwrap_or_else(|| {
+                i.target
+                    .map_or_else(|| i.arguments.clone(), |a| format!("sub_{a:x}"))
+            }));
+            return Some(vec![n]);
+        }
+        Flow::Conditional => return Some(vec![raw_node(i, 0, "branch", None, condition(i, c))]),
+        Flow::Jump => {
+            return Some(vec![raw_node(
+                i,
+                0,
+                "jump",
+                None,
+                i.target.map_or_else(
+                    || Expr::unknown("unresolved target", c.bits),
+                    |a| Expr::c(a, c.bits),
+                ),
+            )]);
+        }
+        Flow::Stop => {
+            let mut n = raw_node(i, 0, "stop", None, Expr::unknown(m, 0));
+            n.text = Some(i.mnemonic.clone());
+            return Some(vec![n]);
+        }
+        _ => {}
+    }
+    if m == "nop" {
+        return Some(vec![raw_node(i, 0, "nop", None, Expr::c(0, 0))]);
+    }
+    if i.modified || i.relocation.is_some() || ops.iter().any(|o| o.modified) {
+        return None;
+    }
+    let dst = ops.first()?;
+    let reg = if let Arg::Reg { name } = &dst.arg {
+        c.alias(name)
+    } else {
+        None
+    };
+    let width = reg
+        .as_ref()
+        .map(|(_, w)| *w)
+        .or_else(|| (dst.width > 0).then_some(dst.width))?;
+    if ![8, 16, 32, 64].contains(&width) {
+        return None;
+    }
+    let read = |n: usize| c.val(ops.get(n)?, width, i);
+    if matches!(m, "cmp" | "test" | "tst" | "cmn") && ops.len() == 2 {
+        let op = match m {
+            "cmp" => "sub",
+            "cmn" => "add",
+            _ => "and",
+        };
+        return Some(vec![raw_node(
+            i,
+            0,
+            "assign",
+            Some("flags".into()),
+            Expr::op(&format!("flags_{op}"), 0, vec![read(0)?, read(1)?]),
+        )]);
+    }
+    if matches!(m, "str" | "stur" | "strb" | "strh") && ops.len() == 2 {
+        let w = match m {
+            "strb" => 8,
+            "strh" => 16,
+            _ => width,
+        };
+        return Some(vec![raw_node(
+            i,
+            0,
+            "store",
+            Some("memory".into()),
+            Expr::op(
+                "store",
+                0,
+                vec![
+                    Expr::reg("memory", 0),
+                    c.addr(&ops[1].arg, i)?,
+                    read(0)?.cast(w),
+                ],
+            ),
+        )]);
+    }
+    let mut flags = None;
+    let value = match m {
+        "mov" | "movabs" | "movz" if ops.len() == 2 => read(1)?,
+        "ldr" | "ldur" | "ldrb" | "ldrh" if ops.len() == 2 => {
+            let w = match m {
+                "ldrb" => 8,
+                "ldrh" => 16,
+                _ => width,
+            };
+            if !matches!(ops[1].arg, Arg::Mem { .. }) {
+                return None;
+            }
+            c.val(&ops[1], w, i)?.cast(width)
+        }
+        "lea" if ops.len() == 2 => c.addr(&ops[1].arg, i)?.cast(width),
+        "adr" | "adrp" if ops.len() == 2 => read(1)?,
+        "add" | "adds" | "sub" | "subs" | "and" | "ands" | "or" | "orr" | "xor" | "eor" | "mul"
+        | "imul" => {
+            let op = match m {
+                "adds" => "add",
+                "subs" => "sub",
+                "ands" => "and",
+                "orr" => "or",
+                "eor" => "xor",
+                "imul" => "mul",
+                s => s,
+            };
+            if c.x86() && ((m == "mul") || (m == "imul" && ops.len() != 2 && ops.len() != 3)) {
+                return None;
+            }
+            let (left, right) = match ops.len() {
+                2 => (read(0)?, read(1)?),
+                3 => (read(1)?, read(2)?),
+                _ => return None,
+            };
+            if c.x86() || i.writes_flags {
+                flags = Some(Expr::op(
+                    &format!("flags_{op}"),
+                    0,
+                    vec![left.clone(), right.clone()],
+                ))
+            }
+            Expr::op(op, width, vec![left, right])
+        }
+        _ => return None,
+    };
+    // Flag operands must see pre-instruction values, including for two-address x86.
+    let mut out = vec![];
+    if let Some(f) = flags {
+        out.push(raw_node(i, 0, "assign", Some("flags".into()), f))
+    }
+    if let Some((name, _)) = reg {
+        if name != "xzr" {
+            out.push(raw_node(
+                i,
+                out.len(),
+                "assign",
+                Some(name),
+                value.cast(c.bits),
+            ))
+        }
+    } else if matches!(dst.arg, Arg::Mem { .. }) {
+        out.push(raw_node(
+            i,
+            out.len(),
+            "store",
+            Some("memory".into()),
+            Expr::op(
+                "store",
+                0,
+                vec![Expr::reg("memory", 0), c.addr(&dst.arg, i)?, value],
+            ),
+        ))
+    } else {
+        return None;
+    }
+    Some(out)
+}
+
+fn resolve(e: &mut Expr, state: &BTreeMap<String, String>) {
+    match &mut e.term {
+        Term::Register(s) => e.term = Term::Value(state[s].clone()),
+        Term::Apply(_, args) => {
+            for a in args {
+                resolve(a, state)
+            }
+        }
+        _ => {}
+    }
+}
+fn version(reg: &str, id: &str) -> String {
+    format!("{reg}_{id}")
+}
+fn clobbers(abi: &Abi, r: &str) -> bool {
+    if let Some(volatile) = abi.volatile {
+        return r == "memory" || volatile.contains(&r);
+    }
+    match abi.ret {
+        "rax" => {
+            !matches!(r, "rbx" | "rbp" | "rsp" | "r12" | "r13" | "r14" | "r15")
+                && !(abi.name.starts_with("Microsoft") && matches!(r, "rdi" | "rsi"))
+        }
+        "eax" => !matches!(r, "ebx" | "ebp" | "esi" | "edi" | "esp"),
+        "x0" => {
+            r != "sp"
+                && !r
+                    .strip_prefix('x')
+                    .and_then(|n| n.parse::<u8>().ok())
+                    .is_some_and(|n| (19..=29).contains(&n))
+        }
+        _ => {
+            r != "sp"
+                && !r
+                    .strip_prefix('r')
+                    .and_then(|n| n.parse::<u8>().ok())
+                    .is_some_and(|n| (4..=11).contains(&n))
+        }
+    }
+}
+fn output(n: &Node, reg: &str, abi: &Abi) -> bool {
+    n.dest.as_deref() == Some(reg) || n.kind == "opaque" || (n.kind == "call" && clobbers(abi, reg))
+}
+pub fn lift(f: &Function, format: &str, lifter: &dyn Lifter) -> Result<Program> {
+    lift_with_abi(f, Abi::select(&f.arch, format), lifter)
+}
+pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Program> {
+    let bits = if f.arch.contains("64") { 64 } else { 32 };
+    let mut registers = BTreeMap::new();
+    let mut slots = BTreeSet::new();
+    let mut blocks = vec![];
+    for b in &f.blocks {
+        checkpoint()?;
+        let mut nodes = vec![];
+        for i in &b.instructions {
+            for op in &i.operands {
+                if let Arg::Mem {
+                    base,
+                    index,
+                    displacement,
+                    ..
+                } = &op.arg
+                    && index.is_empty()
+                    && matches!(
+                        base.as_str(),
+                        "sp" | "rsp" | "esp" | "rbp" | "ebp" | "fp" | "x29" | "r11"
+                    )
+                {
+                    slots.insert(StackAccess {
+                        base: base.clone(),
+                        displacement: *displacement,
+                        bits: op.width,
+                        instruction: i.address,
+                    });
+                }
+            }
+            for n in lifter.lift(i, &f.arch, &abi) {
+                n.expr.walk(&mut |e| {
+                    if let Term::Register(s) = &e.term {
+                        registers.insert(s.clone(), e.bits);
+                    }
+                });
+                if let Some(dst) = &n.dest {
+                    registers.insert(dst.clone(), n.expr.bits);
+                }
+                nodes.push(n);
+            }
+        }
+        blocks.push(IrBlock {
+            edges: b.edges.clone(),
+            address: b.address,
+            nodes,
+        })
+    }
+    registers.entry(abi.ret.into()).or_insert(bits);
+    registers.entry("memory".into()).or_insert(0);
+    if registers.len().saturating_mul(blocks.len()) > 1_000_000 {
+        return Err("SSA state limit exceeded".into());
+    }
+    let mut preds = BTreeMap::<u64, Vec<u64>>::new();
+    for b in &f.blocks {
+        for e in &b.edges {
+            if let Some(t) = e.target.filter(|_| e.local) {
+                preds.entry(t).or_default().push(b.address);
+            }
+        }
+    }
+    for ps in preds.values_mut() {
+        ps.sort_unstable();
+        ps.dedup()
+    }
+    let join = |a: u64| preds.get(&a).map_or(0, Vec::len) + usize::from(a == f.entry) > 1;
+    let mut exits = BTreeMap::<(u64, String), String>::new();
+    for b in &blocks {
+        for r in registers.keys() {
+            if let Some(n) = b.nodes.iter().rev().find(|n| output(n, r, &abi)) {
+                exits.insert((b.address, r.clone()), version(r, &n.id));
+            } else if join(b.address) {
+                exits.insert((b.address, r.clone()), format!("{r}_phi_{:x}", b.address));
+            }
+        }
+    }
+    fn outgoing(
+        mut a: u64,
+        r: &str,
+        preds: &BTreeMap<u64, Vec<u64>>,
+        exits: &mut BTreeMap<(u64, String), String>,
+    ) -> String {
+        let mut path = vec![];
+        let value = loop {
+            if let Some(v) = exits.get(&(a, r.to_owned())) {
+                break v.clone();
+            }
+            path.push(a);
+            match preds.get(&a).and_then(|p| p.first()) {
+                Some(p) => a = *p,
+                None => break format!("{r}_in"),
+            }
+        };
+        for a in path {
+            exits.insert((a, r.into()), value.clone());
+        }
+        value
+    }
+    let mut args = BTreeSet::new();
+    for b in &mut blocks {
+        checkpoint()?;
+        let mut state = BTreeMap::new();
+        let mut phis = vec![];
+        let ps = preds.get(&b.address).cloned().unwrap_or_default();
+        for (r, &w) in &registers {
+            let initial = format!("{r}_in");
+            let v = if join(b.address) {
+                let dest = format!("{r}_phi_{:x}", b.address);
+                let mut values = vec![];
+                let mut incoming = vec![];
+                if b.address == f.entry {
+                    incoming.push("entry".into());
+                    values.push(Expr {
+                        bits: w,
+                        term: Term::Value(initial.clone()),
+                    });
+                }
+                for &p in &ps {
+                    incoming.push(format!("{p:#x}"));
+                    values.push(Expr {
+                        bits: w,
+                        term: Term::Value(outgoing(p, r, &preds, &mut exits)),
+                    });
+                }
+                phis.push(Node {
+                    id: dest.clone(),
+                    sources: vec![b.address],
+                    origins: vec![],
+                    kind: "phi".into(),
+                    dest: Some(dest.clone()),
+                    expr: Expr::op("phi", w, values),
+                    text: None,
+                    incoming,
+                    outputs: vec![],
+                });
+                dest
+            } else if let Some(p) = ps.first() {
+                outgoing(*p, r, &preds, &mut exits)
+            } else {
+                initial
+            };
+            state.insert(r.clone(), v);
+        }
+        for n in &mut b.nodes {
+            resolve(&mut n.expr, &state);
+            if matches!(n.kind.as_str(), "opaque" | "call") {
+                // Explicit state snapshot and fresh definitions prevent propagation across unknown effects.
+                let inputs = registers
+                    .iter()
+                    .map(|(r, &w)| Expr {
+                        bits: w,
+                        term: Term::Value(state[r].clone()),
+                    })
+                    .collect();
+                n.expr = Expr::op("machine_state", 0, inputs);
+                for r in registers.keys() {
+                    if !output(n, r, &abi) {
+                        continue;
+                    }
+                    state.insert(r.clone(), version(r, &n.id));
+                    n.outputs.push(version(r, &n.id));
+                }
+            } else {
+                n.expr.walk(&mut |e| {
+                    if let Term::Value(s) = &e.term
+                        && let Some(r) = s.strip_suffix("_in")
+                        && abi.args.contains(&r)
+                        && n.kind != "return"
+                    {
+                        args.insert(r.to_owned());
+                    }
+                });
+            }
+            if let Some(r) = &mut n.dest {
+                let v = version(r, &n.id);
+                state.insert(r.clone(), v.clone());
+                *r = v;
+            }
+        }
+        phis.append(&mut b.nodes);
+        b.nodes = phis;
+    }
+    let signature = crate::types::signature(&blocks, &abi);
+    let frame = crate::frame::recover(&blocks, &f.arch);
+    Ok(Program {
+        entry: f.entry,
+        frame,
+        signature,
+        convention: format!("{} (inferred)", abi.name),
+        arguments: abi
+            .args
+            .iter()
+            .filter(|r| args.contains(**r))
+            .map(|r| (*r).into())
+            .collect(),
+        stack_accesses: slots.into_iter().collect(),
+        blocks,
+        eliminated: BTreeMap::new(),
+    })
+}
+pub trait Pass {
+    fn run(&self, program: &mut Program);
+}
+pub struct Simplify;
+impl Pass for Simplify {
+    fn run(&self, p: &mut Program) {
+        let mut known = BTreeMap::<String, (Expr, Vec<u64>, Vec<String>)>::new();
+        fn fold(
+            e: &mut Expr,
+            known: &BTreeMap<String, (Expr, Vec<u64>, Vec<String>)>,
+            src: &mut Vec<u64>,
+            ids: &mut Vec<String>,
+        ) {
+            if let Term::Value(v) = &e.term {
+                if let Some((x, s, o)) = known.get(v) {
+                    *e = x.clone();
+                    src.extend(s);
+                    ids.extend(o.iter().cloned())
+                }
+                return;
+            }
+            let Term::Apply(op, a) = &mut e.term else {
+                return;
+            };
+            for x in a.iter_mut() {
+                fold(x, known, src, ids)
+            }
+            let constant = |x: &Expr| {
+                if let Term::Constant(c) = x.term {
+                    Some(c)
+                } else {
+                    None
+                }
+            };
+            let same = a.len() == 2 && a[0] == a[1];
+            let simplified = match (op.as_str(), a.as_slice()) {
+                ("trunc" | "zext", [x]) if constant(x).is_some() => {
+                    Some(Expr::c(constant(x).unwrap(), e.bits))
+                }
+                ("trunc", [x]) => {
+                    if let Term::Apply(op, y) = &x.term {
+                        (op == "zext" && y[0].bits == e.bits).then(|| y[0].clone())
+                    } else {
+                        None
+                    }
+                }
+                ("phi", args) if !args.is_empty() && args.iter().all(|x| *x == args[0]) => {
+                    Some(args[0].clone())
+                }
+                ("xor" | "sub", [_, _]) if same => Some(Expr::c(0, e.bits)),
+                ("and" | "or", [x, _]) if same => Some(x.clone()),
+                ("add" | "sub" | "or" | "xor", [x, y]) if constant(y) == Some(0) => Some(x.clone()),
+                ("mul", [x, y]) if constant(y) == Some(1) => Some(x.clone()),
+                (op, [x, y]) => constant(x).zip(constant(y)).and_then(|(l, r)| {
+                    Some(Expr::c(
+                        match op {
+                            "add" => l.wrapping_add(r),
+                            "sub" => l.wrapping_sub(r),
+                            "mul" => l.wrapping_mul(r),
+                            "and" => l & r,
+                            "or" => l | r,
+                            "xor" => l ^ r,
+                            "eq" => u64::from(l == r),
+                            "ne" => u64::from(l != r),
+                            _ => return None,
+                        },
+                        e.bits,
+                    ))
+                }),
+                _ => None,
+            };
+            if let Some(s) = simplified {
+                *e = s
+            }
+        }
+        for b in &mut p.blocks {
+            for n in &mut b.nodes {
+                fold(&mut n.expr, &known, &mut n.sources, &mut n.origins);
+                if n.kind == "phi"
+                    && let Term::Apply(op, v) = &n.expr.term
+                    && op == "phi"
+                {
+                    let d = n.dest.as_deref().unwrap_or("");
+                    let other = v
+                        .iter()
+                        .filter(|e| !matches!(&e.term,Term::Value(x) if x==d))
+                        .collect::<Vec<_>>();
+                    if let Some(&first) = other.first()
+                        && other.iter().all(|&x| x == first)
+                    {
+                        n.expr = first.clone();
+                    }
+                }
+                n.origins.sort();
+                n.origins.dedup();
+                n.sources.sort_unstable();
+                n.sources.dedup();
+                if let Some(d) = &n.dest
+                    && matches!(n.expr.term, Term::Constant(_) | Term::Value(_))
+                    && n.origins.len() < 128
+                    && n.sources.len() < 128
+                {
+                    known.insert(
+                        d.clone(),
+                        (
+                            n.expr.clone(),
+                            n.sources.clone(),
+                            n.origins
+                                .iter()
+                                .cloned()
+                                .chain(std::iter::once(n.id.clone()))
+                                .collect(),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+pub struct DeadCode;
+impl Pass for DeadCode {
+    fn run(&self, p: &mut Program) {
+        let mut needed = BTreeSet::new();
+        let mut defs = BTreeMap::new();
+        for b in &p.blocks {
+            for n in &b.nodes {
+                if let Some(d) = &n.dest {
+                    defs.insert(d.clone(), n);
+                }
+                if !matches!(n.kind.as_str(), "assign" | "phi" | "nop") || has_load(&n.expr) {
+                    needed.insert(n.id.clone());
+                }
+            }
+        }
+        let mut work = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.nodes)
+            .filter(|n| needed.contains(&n.id))
+            .collect::<Vec<_>>();
+        while let Some(n) = work.pop() {
+            n.expr.walk(&mut |e| {
+                if let Term::Value(d) = &e.term
+                    && let Some(def) = defs.get(d)
+                    && needed.insert(def.id.clone())
+                {
+                    work.push(*def)
+                }
+            })
+        }
+        for b in &mut p.blocks {
+            b.nodes.retain(|n| {
+                if needed.contains(&n.id) {
+                    true
+                } else {
+                    p.eliminated.insert(n.id.clone(), n.sources.clone());
+                    false
+                }
+            })
+        }
+    }
+}
+pub(crate) fn has_load(e: &Expr) -> bool {
+    let mut yes = false;
+    e.walk(&mut |x| {
+        if matches!(&x.term,Term::Apply(n,_) if n=="load") {
+            yes = true
+        }
+    });
+    yes
+}
+pub fn optimize(p: &mut Program) {
+    Simplify.run(p);
+    NormalizeFlow.run(p);
+    DeadCode.run(p);
+}
+
+pub struct NormalizeFlow;
+impl Pass for NormalizeFlow {
+    fn run(&self, p: &mut Program) {
+        for block in &mut p.blocks {
+            if block.edges.len() != 2 {
+                continue;
+            }
+            let Some(branch) = block.nodes.last_mut().filter(|n| n.kind == "branch") else {
+                continue;
+            };
+            let (taken, fallthrough) = (&block.edges[0], &block.edges[1]);
+            let keep = match branch.expr.term {
+                Term::Constant(0) => 1,
+                Term::Constant(_) => 0,
+                _ if taken.target.is_some() && taken.target == fallthrough.target => 0,
+                _ => continue,
+            };
+            let mut edge = block.edges[keep].clone();
+            edge.kind = "jump".into();
+            branch.kind = "jump".into();
+            branch.expr = edge.target.map_or_else(
+                || Expr::unknown("unresolved target", 64),
+                |a| Expr::c(a, 64),
+            );
+            block.edges = vec![edge];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn constants_keep_bit_width() {
+        assert_eq!(Expr::c(u64::MAX, 8).term, Term::Constant(255));
+        assert_eq!(Expr::c(256, 8).term, Term::Constant(0));
+    }
+    #[test]
+    fn subregisters_zero_extend_in_64_bit_modes() {
+        for (arch, low, root) in [("arm64", "w9", "x9"), ("x86-64", "r12d", "r12")] {
+            let c = Context {
+                arch,
+                bits: 64,
+                abi: Abi::select(arch, "Elf"),
+            };
+            assert_eq!(c.alias(low), Some((root.into(), 32)));
+            assert_eq!(c.read(low).unwrap().bits, 32);
+        }
+    }
+}

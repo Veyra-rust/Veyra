@@ -1,0 +1,695 @@
+use crate::{
+    analysis::{Edge, Function},
+    ir::{Expr, Node, Program, Term},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Line {
+    pub text: String,
+    pub instructions: Vec<u64>,
+    pub ir: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pseudocode {
+    pub lines: Vec<Line>,
+    pub assembly_to_lines: BTreeMap<u64, Vec<usize>>,
+    pub ir_to_lines: BTreeMap<String, Vec<usize>>,
+    pub diagnostics: Vec<String>,
+}
+pub trait Renderer {
+    fn render(&self, function: &Function, ir: &Program, name: &str) -> Pseudocode;
+}
+pub struct CLike;
+fn ty(bits: u16) -> String {
+    match bits {
+        0 => "state".into(),
+        1 => "bool".into(),
+        n => format!("u{n}"),
+    }
+}
+fn ident(name: &str) -> String {
+    let mut s = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if s.is_empty() || s.starts_with(|c: char| c.is_ascii_digit()) {
+        s.insert(0, '_')
+    }
+    s
+}
+fn safe_text(s: &str) -> String {
+    s.escape_default().to_string().replace("*/", "* /")
+}
+fn target(e: &Edge) -> String {
+    e.target.map_or_else(
+        || "unresolved_branch()".into(),
+        |a| {
+            if e.local {
+                format!("goto L_{a:x}")
+            } else {
+                format!("transfer_to(0x{a:x})")
+            }
+        },
+    )
+}
+struct Writer<'a> {
+    lines: Vec<Line>,
+    defs: BTreeMap<&'a str, &'a Node>,
+    inline: BTreeSet<&'a str>,
+    names: BTreeMap<u64, String>,
+    effects: BTreeMap<String, String>,
+    slots: BTreeMap<(String, bool), String>,
+}
+impl Writer<'_> {
+    fn line(&mut self, indent: usize, text: String, from: &[&Node]) {
+        let mut src = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for n in from {
+            src.extend(n.sources.iter().copied());
+            ids.insert(n.id.clone());
+            ids.extend(n.origins.iter().cloned());
+        }
+        self.lines.push(Line {
+            text: format!("{}{text}", "    ".repeat(indent)),
+            instructions: src.into_iter().collect(),
+            ir: ids.into_iter().collect(),
+        });
+    }
+    fn expr<'a>(&'a self, e: &Expr, from: &mut Vec<&'a Node>) -> String {
+        match &e.term {
+            Term::Constant(v) => {
+                if *v <= 999 {
+                    v.to_string()
+                } else {
+                    format!("{v:#x}")
+                }
+            }
+            Term::Unknown(s) => format!("unknown({:?})", safe_text(s)),
+            Term::Register(s) => s.clone(),
+            Term::Value(v) => {
+                if self.inline.contains(v.as_str())
+                    && let Some(&n) = self.defs.get(v.as_str())
+                {
+                    from.push(n);
+                    return self.expr(&n.expr, from);
+                }
+                self.effects.get(v).cloned().unwrap_or_else(|| v.clone())
+            }
+            Term::Apply(op, args) => {
+                if let Some(cond) = op.strip_prefix("cc_")
+                    && let Some(Expr {
+                        term: Term::Value(v),
+                        ..
+                    }) = args.first()
+                    && let Some(&n) = self.defs.get(v.as_str())
+                    && let Term::Apply(f, ops) = &n.expr.term
+                    && f == "flags_sub"
+                    && ops.len() == 2
+                {
+                    let cmp = match cond {
+                        "eq" => Some("=="),
+                        "ne" => Some("!="),
+                        "slt" | "ult" => Some("<"),
+                        "sle" | "ule" => Some("<="),
+                        "sgt" | "ugt" => Some(">"),
+                        "sge" | "uge" => Some(">="),
+                        _ => None,
+                    };
+                    if let Some(cmp) = cmp {
+                        from.push(n);
+                        let mut a = self.expr(&ops[0], from);
+                        let mut b = self.expr(&ops[1], from);
+                        if cond.starts_with('s') {
+                            a = format!("(i{}){a}", ops[0].bits);
+                            b = format!("(i{}){b}", ops[1].bits)
+                        }
+                        return format!("({a} {cmp} {b})");
+                    }
+                }
+                let a = args.iter().map(|x| self.expr(x, from)).collect::<Vec<_>>();
+                let bin = match op.as_str() {
+                    "add" => "+",
+                    "sub" => "-",
+                    "mul" => "*",
+                    "and" => "&",
+                    "or" => "|",
+                    "xor" => "^",
+                    "eq" => "==",
+                    "ne" => "!=",
+                    _ => "",
+                };
+                if !bin.is_empty() && a.len() == 2 {
+                    return format!("({} {bin} {})", a[0], a[1]);
+                }
+                match (op.as_str(), a.as_slice()) {
+                    ("trunc" | "zext", [v]) => format!("({}){v}", ty(e.bits)),
+                    ("load", [_, ptr]) => from
+                        .first()
+                        .and_then(|n| self.slots.get(&(n.id.clone(), false)))
+                        .cloned()
+                        .unwrap_or_else(|| format!("*({}*)({ptr})", ty(e.bits))),
+                    ("store", [_, ptr, v]) => {
+                        let dest = from
+                            .first()
+                            .and_then(|n| self.slots.get(&(n.id.clone(), true)))
+                            .cloned()
+                            .unwrap_or_else(|| format!("*({}*)({ptr})", ty(args[2].bits)));
+                        format!("{dest} = {v}")
+                    }
+                    _ => format!("{op}({})", a.join(", ")),
+                }
+            }
+        }
+    }
+    fn emit(&mut self, indent: usize, n: &Node, prefix: &str, suffix: &str) {
+        let mut from = vec![n];
+        let exp = self.expr(&n.expr, &mut from);
+        let text = format!("{prefix}{exp}{suffix}");
+        let src = from
+            .iter()
+            .flat_map(|x| x.sources.iter().copied())
+            .collect::<BTreeSet<_>>();
+        let ids = from
+            .iter()
+            .flat_map(|x| {
+                x.origins
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(x.id.clone()))
+            })
+            .collect::<BTreeSet<_>>();
+        self.lines.push(Line {
+            text: format!("{}{text}", "    ".repeat(indent)),
+            instructions: src.into_iter().collect(),
+            ir: ids.into_iter().collect(),
+        });
+    }
+    fn body(&mut self, nodes: &[Node], indent: usize) {
+        for n in nodes {
+            if n.dest
+                .as_ref()
+                .is_some_and(|s| self.inline.contains(s.as_str()))
+            {
+                continue;
+            }
+            match n.kind.as_str() {
+                "assign" | "phi" => {
+                    let after = if n.kind == "phi" {
+                        format!("; /* predecessors {} */", n.incoming.join(", "))
+                    } else {
+                        ";".into()
+                    };
+                    self.emit(
+                        indent,
+                        n,
+                        &format!("{} {} = ", ty(n.expr.bits), n.dest.as_deref().unwrap()),
+                        &after,
+                    )
+                }
+                "return" => self.emit(indent, n, "return ", "; /* inferred return register */"),
+                "store" => self.emit(indent, n, "", ";"),
+                "opaque" => self.line(
+                    indent,
+                    format!(
+                        "state after_{} = opaque({:?});",
+                        n.id,
+                        n.text.as_deref().unwrap_or("")
+                    ),
+                    &[n],
+                ),
+                "call" => {
+                    let t = n.text.as_deref().unwrap_or("");
+                    let name = t
+                        .strip_prefix("sub_")
+                        .and_then(|s| u64::from_str_radix(s, 16).ok())
+                        .and_then(|a| self.names.get(&a))
+                        .map_or(t, String::as_str);
+                    self.line(
+                        indent,
+                        format!(
+                            "state after_{} = call_unknown_signature({:?});",
+                            n.id,
+                            safe_text(name)
+                        ),
+                        &[n],
+                    )
+                }
+                "guard" => self.line(
+                    indent,
+                    format!(
+                        "require_authentication({:?});",
+                        n.text.as_deref().unwrap_or("")
+                    ),
+                    &[n],
+                ),
+                "stop" => self.line(
+                    indent,
+                    format!("stop({:?});", n.text.as_deref().unwrap_or("")),
+                    &[n],
+                ),
+                _ => {}
+            }
+        }
+    }
+}
+struct Case<'a> {
+    block: usize,
+    test: &'a Node,
+    flags: Option<&'a Node>,
+    selector: &'a Expr,
+    value: u64,
+    hit: &'a Edge,
+    miss: &'a Edge,
+}
+fn equality_case<'a>(
+    p: &'a Program,
+    i: usize,
+    counts: &BTreeMap<String, usize>,
+) -> Option<Case<'a>> {
+    let b = &p.blocks[i];
+    let nodes = &p.blocks[i].nodes;
+    if b.edges.len() != 2 {
+        return None;
+    }
+    let test = nodes.last()?;
+    if test.kind != "branch" {
+        return None;
+    }
+    let Term::Apply(cc, operands) = &test.expr.term else {
+        return None;
+    };
+    let (selector, value, flags, eq) = match cc.as_str() {
+        "eq" | "ne" if nodes.len() == 1 && operands.len() == 2 => {
+            (&operands[0], &operands[1], None, cc == "eq")
+        }
+        "cc_eq" | "cc_ne" if nodes.len() == 2 && operands.len() == 1 => {
+            let Term::Value(v) = &operands[0].term else {
+                return None;
+            };
+            let flag = &nodes[0];
+            if flag.dest.as_ref() != Some(v) || counts.get(v) != Some(&1) {
+                return None;
+            }
+            let Term::Apply(op, cmp) = &flag.expr.term else {
+                return None;
+            };
+            if op != "flags_sub" || cmp.len() != 2 {
+                return None;
+            }
+            (&cmp[0], &cmp[1], Some(flag), cc == "cc_eq")
+        }
+        _ => return None,
+    };
+    let Term::Constant(value) = value.term else {
+        return None;
+    };
+    let hit = usize::from(!eq);
+    Some(Case {
+        block: i,
+        test,
+        flags,
+        selector,
+        value,
+        hit: &b.edges[hit],
+        miss: &b.edges[1 - hit],
+    })
+}
+fn cases<'a>(
+    p: &'a Program,
+    i: usize,
+    counts: &BTreeMap<String, usize>,
+    idx: &BTreeMap<u64, usize>,
+    pred: &BTreeMap<u64, usize>,
+) -> Vec<Case<'a>> {
+    let mut chain: Vec<Case<'a>> = vec![];
+    let mut at = i;
+    let mut used = BTreeSet::new();
+    while let Some(c) = equality_case(p, at, counts) {
+        if chain
+            .first()
+            .is_some_and(|first| first.selector != c.selector)
+            || !used.insert(c.value)
+        {
+            break;
+        }
+        let next = c
+            .miss
+            .target
+            .filter(|a| c.miss.local && pred.get(a) == Some(&1))
+            .and_then(|a| idx.get(&a).copied())
+            .filter(|&n| n > at);
+        chain.push(c);
+        if let Some(n) = next { at = n } else { break }
+    }
+    if chain.len() < 2 {
+        return vec![];
+    }
+    let hidden = chain[1..]
+        .iter()
+        .map(|c| p.blocks[c.block].address)
+        .collect::<BTreeSet<_>>();
+    if chain
+        .iter()
+        .any(|c| c.hit.target.is_some_and(|a| hidden.contains(&a)))
+        || chain
+            .last()
+            .and_then(|c| c.miss.target)
+            .is_some_and(|a| hidden.contains(&a))
+    {
+        return vec![];
+    }
+    chain
+}
+
+impl Renderer for CLike {
+    fn render(&self, f: &Function, p: &Program, name: &str) -> Pseudocode {
+        let mut counts = BTreeMap::new();
+        let mut defs = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for r in &f.references {
+            if let (Some(a), Some(n)) = (r.to, &r.symbol) {
+                names.insert(a, n.clone());
+            }
+        }
+        for n in p.blocks.iter().flat_map(|b| &b.nodes) {
+            if let Some(d) = &n.dest {
+                defs.insert(d.as_str(), n);
+            }
+            n.expr.walk(&mut |e| {
+                if let Term::Value(v) = &e.term {
+                    *counts.entry(v.clone()).or_insert(0usize) += 1
+                }
+            })
+        }
+        // Only inline into a consumer in the same block. Memory accesses retain their evaluation point.
+        let mut inline = BTreeSet::new();
+        for b in &p.blocks {
+            let mut candidates = BTreeSet::new();
+            for n in &b.nodes {
+                n.expr.walk(&mut |e| {
+                    if let Term::Value(v) = &e.term
+                        && let Some(&key) = candidates.get(v.as_str())
+                    {
+                        inline.insert(key);
+                    }
+                });
+                if let Some(d) = &n.dest
+                    && n.kind == "assign"
+                    && counts.get(d) == Some(&1)
+                    && !crate::ir::has_load(&n.expr)
+                {
+                    candidates.insert(d.as_str());
+                }
+            }
+        }
+        // Keep definitions for chains beyond the expression expansion depth.
+        let mut depths = BTreeMap::new();
+        for b in &p.blocks {
+            for n in &b.nodes {
+                let mut depth = 0;
+                n.expr.walk(&mut |e| {
+                    if let Term::Value(v) = &e.term
+                        && inline.contains(v.as_str())
+                    {
+                        depth = depth.max(depths.get(v.as_str()).copied().unwrap_or(0) + 1)
+                    }
+                });
+                if let Some(d) = &n.dest {
+                    if depth >= 3 {
+                        inline.remove(d.as_str());
+                        depth = 0
+                    }
+                    depths.insert(d.as_str(), depth);
+                }
+            }
+        }
+        let mut effects = BTreeMap::new();
+        for n in p.blocks.iter().flat_map(|b| &b.nodes) {
+            for dest in &n.outputs {
+                if let Some(reg) = dest.strip_suffix(&format!("_{}", n.id)) {
+                    effects.insert(dest.clone(), format!("after_{}.{reg}", n.id));
+                }
+            }
+        }
+        // Give an entry-relative stack location a local name only for unambiguous references.
+        let mut by_pc: BTreeMap<(u64, bool), Vec<_>> = BTreeMap::new();
+        for slot in &p.frame.slots {
+            for (write, pcs) in [(false, &slot.reads), (true, &slot.writes)] {
+                for pc in pcs {
+                    by_pc.entry((*pc, write)).or_default().push(slot);
+                }
+            }
+        }
+        let mut slots = BTreeMap::new();
+        let mut declarations = BTreeMap::new();
+        for n in p.blocks.iter().flat_map(|b| &b.nodes) {
+            for write in [false, true] {
+                let mut width = None;
+                n.expr.walk(&mut |e| {
+                    if let Term::Apply(op, args) = &e.term {
+                        if !write && op == "load" {
+                            width = Some(e.bits)
+                        } else if write && op == "store" {
+                            width = Some(args[2].bits)
+                        }
+                    }
+                });
+                if let Some(w) = width
+                    && let Some(pc) = n
+                        .sources
+                        .iter()
+                        .find(|pc| by_pc.contains_key(&(**pc, write)))
+                    && let Some([slot]) = by_pc.get(&(*pc, write)).map(Vec::as_slice)
+                    && w == slot.bits
+                {
+                    let name = format!(
+                        "stack_{}{}_{}",
+                        if slot.offset < 0 { "m" } else { "p" },
+                        slot.offset.unsigned_abs(),
+                        w
+                    );
+                    slots.insert((n.id.clone(), write), name.clone());
+                    declarations.insert(name, (w, slot.offset));
+                }
+            }
+        }
+        let mut w = Writer {
+            lines: vec![],
+            defs,
+            inline,
+            names,
+            effects,
+            slots,
+        };
+        let args = p
+            .signature
+            .parameters
+            .iter()
+            .map(|arg| {
+                format!(
+                    "{} {}_in",
+                    if arg.address_operand {
+                        "ptr".into()
+                    } else {
+                        ty(arg.observed_bits)
+                    },
+                    arg.register
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        w.line(
+            0,
+            format!("unknown {}({args}) {{ /* {} */", ident(name), p.convention),
+            &[],
+        );
+        for (name, (bits, off)) in declarations {
+            w.line(
+                1,
+                format!(
+                    "{} &{name} = stack_ref<{}>(entry_sp, {off});",
+                    ty(bits),
+                    ty(bits)
+                ),
+                &[],
+            );
+        }
+        let idx: BTreeMap<_, _> = f
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.address, i))
+            .collect();
+        let mut pred = BTreeMap::<u64, usize>::new();
+        for e in p.blocks.iter().flat_map(|b| &b.edges).filter(|e| e.local) {
+            *pred.entry(e.target.unwrap()).or_default() += 1
+        }
+        let mut consumed = BTreeSet::new();
+        for (i, b) in p.blocks.iter().enumerate() {
+            if consumed.contains(&i) {
+                continue;
+            }
+            let nodes = &p.blocks[i].nodes;
+            if f.blocks.len() > 1 {
+                w.line(0, format!("L_{:x}:", b.address), &[])
+            }
+            let chain = cases(p, i, &counts, &idx, &pred);
+            if let Some(first) = chain.first() {
+                let mut trace = vec![];
+                let selector = w.expr(first.selector, &mut trace);
+                w.line(1, format!("switch ({selector}) {{"), &[first.test]);
+                for c in &chain {
+                    let mut from = vec![c.test];
+                    from.extend(c.flags);
+                    w.line(2, format!("case {}: {};", c.value, target(c.hit)), &from);
+                    if c.block != i {
+                        consumed.insert(c.block);
+                    }
+                }
+                let last = chain.last().unwrap();
+                w.line(2, format!("default: {};", target(last.miss)), &[last.test]);
+                w.line(1, "}".into(), &[]);
+                continue;
+            }
+            let control = nodes.iter().find(|n| n.kind == "branch");
+            let edges = &b.edges;
+            if let Some(n) = control
+                && edges.len() == 2
+            {
+                if let Some(back) = edges
+                    .iter()
+                    .position(|e| e.local && e.target == Some(b.address))
+                {
+                    w.line(1, "do {".into(), &[n]);
+                    w.body(nodes, 2);
+                    w.emit(
+                        1,
+                        n,
+                        if back == 0 {
+                            "} while ("
+                        } else {
+                            "} while (!("
+                        },
+                        if back == 0 { ");" } else { "));" },
+                    );
+                    w.line(1, format!("{};", target(&edges[1 - back])), &[n]);
+                    continue;
+                }
+                // A pre-test loop with a single-entry straight-line body and explicit back edge.
+                if let Some((arm, bi)) = edges.iter().enumerate().find_map(|(arm, e)| {
+                    let j = *idx.get(&e.target?)?;
+                    let body = &p.blocks[j];
+                    (j > i
+                        && pred.get(&body.address) == Some(&1)
+                        && body.edges.len() == 1
+                        && body.edges[0].target == Some(b.address))
+                    .then_some((arm, j))
+                }) {
+                    w.line(1, "while (true) {".into(), &[n]);
+                    w.body(nodes, 2);
+                    w.emit(
+                        2,
+                        n,
+                        if arm == 0 { "if (!(" } else { "if (" },
+                        if arm == 0 { ")) break;" } else { ") break;" },
+                    );
+                    w.body(&p.blocks[bi].nodes, 2);
+                    w.line(1, "}".into(), &[]);
+                    w.line(1, format!("{};", target(&edges[1 - arm])), &[n]);
+                    consumed.insert(bi);
+                    continue;
+                }
+            }
+            w.body(nodes, 1);
+            if let Some(n) = control
+                && edges.len() == 2
+            {
+                let arms = edges
+                    .iter()
+                    .map(|e| {
+                        e.target
+                            .filter(|_| e.local)
+                            .and_then(|a| idx.get(&a).copied())
+                    })
+                    .collect::<Vec<_>>();
+                if let [Some(l), Some(r)] = arms.as_slice() {
+                    let (lb, rb) = (&p.blocks[*l], &p.blocks[*r]);
+                    let join = |b: &crate::ir::IrBlock| {
+                        if b.edges.len() == 1 {
+                            b.edges[0].target
+                        } else {
+                            None
+                        }
+                    };
+                    let terminal = |b: &crate::ir::IrBlock| {
+                        b.nodes
+                            .last()
+                            .is_some_and(|n| matches!(n.kind.as_str(), "return" | "stop"))
+                    };
+                    if l != r
+                        && *l > i
+                        && *r > i
+                        && pred.get(&lb.address) == Some(&1)
+                        && pred.get(&rb.address) == Some(&1)
+                        && ((terminal(lb) && terminal(rb))
+                            || (join(lb).is_some() && join(lb) == join(rb)))
+                    {
+                        w.emit(1, n, "if (", ") {");
+                        w.body(&p.blocks[*l].nodes, 2);
+                        w.line(1, "} else {".into(), &[n]);
+                        w.body(&p.blocks[*r].nodes, 2);
+                        w.line(1, "}".into(), &[]);
+                        if !lb.edges.is_empty() {
+                            w.line(1, format!("{};", target(&lb.edges[0])), &[])
+                        }
+                        consumed.extend([*l, *r]);
+                        continue;
+                    }
+                }
+                w.emit(1, n, "if (", &format!(") {};", target(&edges[0])));
+                w.line(1, format!("{};", target(&edges[1])), &[n]);
+                continue;
+            }
+            if let Some(e) = edges.first() {
+                let ctl = nodes
+                    .iter()
+                    .filter(|n| n.kind == "jump")
+                    .collect::<Vec<_>>();
+                w.line(1, format!("{};", target(e)), &ctl);
+            }
+        }
+        w.line(0, "}".into(), &[]);
+        let mut assembly_to_lines = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .map(|i| (i.address, Vec::new()))
+            .collect::<BTreeMap<_, _>>();
+        let mut ir_to_lines = p
+            .eliminated
+            .keys()
+            .map(|id| (id.clone(), Vec::new()))
+            .collect::<BTreeMap<_, _>>();
+        for (i, l) in w.lines.iter().enumerate() {
+            for a in &l.instructions {
+                assembly_to_lines.entry(*a).or_default().push(i + 1)
+            }
+            for id in &l.ir {
+                ir_to_lines.entry(id.clone()).or_default().push(i + 1)
+            }
+        }
+        Pseudocode {
+            lines: w.lines,
+            assembly_to_lines,
+            ir_to_lines,
+            diagnostics: f.diagnostics.clone(),
+        }
+    }
+}

@@ -1,0 +1,457 @@
+use crate::{Result, analysis, engine::Engine, image::LoadOptions, metadata, number};
+use serde_json::{Value, json};
+use std::{io::Write, path::PathBuf};
+pub const COMMANDS: &[&str] = &[
+    "open",
+    "info",
+    "headers",
+    "sections",
+    "segments",
+    "slices",
+    "map",
+    "symbols",
+    "imports",
+    "exports",
+    "libraries",
+    "commands",
+    "fixups",
+    "pac",
+    "debug",
+    "metadata",
+    "relocations",
+    "strings",
+    "functions",
+    "disasm",
+    "decompile",
+    "ir",
+    "cfg",
+    "callgraph",
+    "xrefs",
+    "seek",
+    "rename",
+    "comment",
+    "annotations",
+    "history",
+    "save",
+    "set",
+    "help",
+    "quit",
+];
+pub const HELP: &str = "rea <command> <file> [options]
+rea open [file] [options]              interactive shell or commands on stdin
+
+Inspect     info  headers  sections  segments  slices  symbols  imports  exports  libraries
+            commands  fixups  pac  metadata  relocations  debug  strings
+Analyze     functions  disasm  ir  cfg  decompile  callgraph  xrefs
+Navigate    --function NAME|ADDRESS, --at ADDRESS, --symbol NAME, map --file-offset N
+Input       --arch arm64|arm64e|arm32|thumb|x86|x86-64, --raw, --base ADDRESS
+Analysis    --workers N, --max-instructions N, --linear, --source, --debug-file FILE, --unoptimized
+Output      --format text|json, --json, --filter TEXT, --limit N, --min-length N
+Project     --project FILE, --cache-stats (stderr)
+Shell       open FILE, seek NAME|ADDRESS, rename [ADDRESS] NAME,
+            comment [ADDRESS] TEXT, set workers|budget|format VALUE, history, save, quit
+Addresses accept decimal or 0x-prefixed hexadecimal.";
+#[derive(Clone)]
+pub struct Options {
+    pub load: LoadOptions,
+    pub db: Option<PathBuf>,
+    pub json: bool,
+    pub at: Option<String>,
+    pub workers: usize,
+    pub budget: usize,
+    pub limit: usize,
+    pub min: usize,
+    pub filter: Option<String>,
+    pub linear: bool,
+    pub source: bool,
+    pub debug_file: Option<PathBuf>,
+    pub file_offset: Option<u64>,
+    pub opt: bool,
+    pub stats: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            load: LoadOptions::default(),
+            db: None,
+            json: false,
+            at: None,
+            workers: std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+            budget: 8192,
+            limit: 1_000_000,
+            min: 4,
+            filter: None,
+            linear: false,
+            source: false,
+            debug_file: None,
+            file_offset: None,
+            opt: true,
+            stats: false,
+        }
+    }
+}
+pub fn parse(
+    args: impl IntoIterator<Item = String>,
+    mut o: Options,
+) -> Result<(Vec<String>, Options)> {
+    let mut args = args.into_iter();
+    let mut free = vec![];
+    while let Some(a) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{a} requires a value"));
+        let mut count = |max| -> Result<usize> {
+            let n = number(&value()?)?;
+            if n == 0 || n > max {
+                return Err(format!("{a} must be in 1..={max}").into());
+            }
+            Ok(n as usize)
+        };
+        match a.as_str() {
+            "--json" => o.json = true,
+            "--format" => {
+                o.json = match value()?.as_str() {
+                    "json" => true,
+                    "text" => false,
+                    _ => return Err("format must be text or json".into()),
+                }
+            }
+            "--debug-file" => {
+                o.debug_file = Some(value()?.into());
+                o.source = true
+            }
+            "--file-offset" => o.file_offset = Some(number(&value()?)?),
+            "--raw" => o.load.raw = true,
+            "--arch" => o.load.arch = Some(value()?),
+            "--base" => o.load.base = number(&value()?)?,
+            "--project" => o.db = Some(value()?.into()),
+            "--workers" => o.workers = count(128)?,
+            "--max-instructions" => o.budget = count(100000)?,
+            "--limit" => o.limit = count(1_000_000)?,
+            "--min-length" => o.min = count(4096)?,
+            "--function" | "--symbol" | "--at" => o.at = Some(value()?),
+            "--filter" => o.filter = Some(value()?),
+            "--linear" => o.linear = true,
+            "--source" => o.source = true,
+            "--unoptimized" => o.opt = false,
+            "--cache-stats" => o.stats = true,
+            "--" => {
+                free.extend(args);
+                break;
+            }
+            "-h" | "--help" => free.insert(0, "help".into()),
+            "-V" | "--version" => free.insert(0, "version".into()),
+            _ if a.starts_with('-') => return Err(format!("unknown option {a}").into()),
+            _ => free.push(a),
+        }
+    }
+    Ok((free, o))
+}
+pub fn address(e: &Engine, o: &Options, seek: Option<u64>) -> Result<u64> {
+    if let Some(v) = &o.at {
+        e.resolve(v)
+    } else {
+        seek.or(e.image.header.entry)
+            .or_else(|| e.image.starts.keys().next().copied())
+            .ok_or_else(|| "choose a function or address with --function or --at".into())
+    }
+}
+pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Result<Value> {
+    let result = match cmd {
+        "map" => metadata::mappings(
+            &e.image,
+            if o.file_offset.is_none() {
+                Some(address(e, o, seek)?)
+            } else {
+                None
+            },
+            o.file_offset,
+        )?,
+        "functions" => {
+            let index = e.index(o.budget, o.workers)?;
+            json!(
+                index
+                    .functions
+                    .into_iter()
+                    .map(|mut f| {
+                        f.name = e.name(f.address);
+                        f
+                    })
+                    .collect::<Vec<_>>()
+            )
+        }
+        "callgraph" | "xrefs" => {
+            let mut rows = if cmd == "callgraph" {
+                e.index(o.budget, o.workers)?
+                    .references
+                    .into_iter()
+                    .filter(|l| l.reference.kind == "call")
+                    .collect()
+            } else {
+                let to = match o.at.as_deref() {
+                    Some(s) => e.resolve(s).ok(),
+                    None => Some(address(e, o, seek)?),
+                };
+                e.xrefs(to, o.at.as_deref(), o.budget, o.workers)?
+            };
+            for link in &mut rows {
+                if let Some(a) = link.reference.to
+                    && let Some(name) = e.names.get(&a)
+                {
+                    link.reference.symbol = Some(name.clone());
+                }
+            }
+            json!(rows)
+        }
+        "disasm" | "decompile" | "cfg" | "ir" => {
+            let a = address(e, o, seek)?;
+            if cmd == "disasm" && o.linear {
+                let mut d = e.components.decoder(&e.image, a)?;
+                let ins = analysis::linear_with(d.as_mut(), &e.image, a, o.budget.min(o.limit))?;
+                json!({"instructions":disassembly(e,ins.iter(),o)?,"mode":"linear"})
+            } else {
+                let mut f = e.function(a, o.budget)?;
+                for r in &mut f.references {
+                    if let Some(a) = r.to
+                        && e.names.contains_key(&a)
+                    {
+                        r.symbol = Some(e.name(a));
+                    }
+                }
+                match cmd {
+                    "cfg" => {
+                        json!({"entry":a,"blocks":f.blocks.iter().map(|b|json!({"address":b.address,"end":b.instructions.last().unwrap().end(),"edges":b.edges})).collect::<Vec<_>>(),"graph":f.graph,"diagnostics":f.diagnostics})
+                    }
+                    "disasm" => {
+                        json!({"instructions":disassembly(e,f.blocks.iter().flat_map(|b|&b.instructions),o)?,"diagnostics":f.diagnostics,"mode":"recursive"})
+                    }
+                    _ => {
+                        let p = e.ir(&f, o.budget, o.opt)?;
+                        if cmd == "ir" {
+                            json!(p)
+                        } else {
+                            json!(e.components.renderer.render(&f, &p, &e.name(a)))
+                        }
+                    }
+                }
+            }
+        }
+        "strings" => metadata::strings(
+            &e.image,
+            o.min,
+            if o.filter.is_some() {
+                1_000_000
+            } else {
+                o.limit
+            },
+        )?,
+        "annotations" => json!({"names":e.names,"comments":e.comments}),
+        _ => {
+            if let Some(parser) = e.components.metadata.get(cmd) {
+                parser.inspect(&e.image)?
+            } else {
+                metadata::inspect(&e.image, cmd)?
+            }
+        }
+    };
+    Ok(result)
+}
+fn disassembly<'a>(
+    e: &Engine,
+    it: impl Iterator<Item = &'a crate::decode::Instruction>,
+    o: &Options,
+) -> Result<Vec<Value>> {
+    let companion = o
+        .debug_file
+        .as_ref()
+        .map(|p| metadata::debug_companion(&e.image, p))
+        .transpose()?;
+    let source = if o.source {
+        Some(metadata::SourceMap::new(
+            companion.as_ref().unwrap_or(&e.image),
+        )?)
+    } else {
+        None
+    };
+    let mut out = vec![];
+    for i in it {
+        let mut row = json!(i);
+        if let Some(a) = i.target
+            && (e.names.contains_key(&a) || e.image.name(a).is_some())
+        {
+            row["symbol"] = json!(e.name(a))
+        }
+        if let Some(comment) = e.comments.get(&i.address) {
+            row["comment"] = json!(comment)
+        }
+        if let Some(s) = &source {
+            row["source"] = json!(s.location(i.address)?)
+        }
+        out.push(row)
+    }
+    Ok(out)
+}
+fn trim(rows: &mut Vec<Value>, o: &Options) {
+    if let Some(s) = &o.filter {
+        rows.retain(|v| v.to_string().contains(s))
+    }
+    rows.truncate(o.limit)
+}
+fn printable(v: &str) -> String {
+    v.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+fn cell(k: &str, v: &Value) -> String {
+    if v.is_null() {
+        return "?".into();
+    }
+    if matches!(
+        k,
+        "address"
+            | "entry"
+            | "from"
+            | "to"
+            | "target_address"
+            | "file_offset"
+            | "physical_address"
+            | "function"
+    ) && let Some(a) = v.as_u64()
+    {
+        return format!("{a:#x}");
+    }
+    v.as_str().map_or_else(|| v.to_string(), printable)
+}
+fn row(w: &mut impl Write, v: &Value) -> std::io::Result<()> {
+    if let Some(map) = v.as_object() {
+        let mut first = true;
+        for (k, v) in map {
+            if !first {
+                write!(w, "  ")?
+            }
+            first = false;
+            write!(w, "{k}={}", cell(k, v))?
+        }
+        writeln!(w)
+    } else {
+        writeln!(w, "{}", cell("", v))
+    }
+}
+fn ir_expr(v: &Value) -> String {
+    let a = &v["args"];
+    if v["op"] == "apply" {
+        let args = a[1]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(ir_expr)
+            .collect::<Vec<_>>();
+        format!("{}({})", a[0].as_str().unwrap_or("?"), args.join(", "))
+    } else if v["op"] == "unknown" {
+        format!("unknown({})", cell("", a))
+    } else {
+        cell("", a)
+    }
+}
+pub fn print(w: &mut impl Write, cmd: &str, mut v: Value, o: &Options) -> Result<()> {
+    if let Some(rows) = v.as_array_mut() {
+        trim(rows, o)
+    } else if cmd == "disasm"
+        && let Some(rows) = v["instructions"].as_array_mut()
+    {
+        trim(rows, o)
+    }
+    if o.json {
+        serde_json::to_writer(&mut *w, &v)?;
+        writeln!(w)?;
+        return Ok(());
+    }
+    if cmd == "decompile" {
+        for l in v["lines"].as_array().into_iter().flatten() {
+            writeln!(w, "{}", l["text"].as_str().unwrap_or(""))?
+        }
+    } else if cmd == "disasm" {
+        for i in v["instructions"].as_array().into_iter().flatten() {
+            write!(
+                w,
+                "{:#018x}  {:9} {}",
+                i["address"].as_u64().unwrap(),
+                i["mnemonic"].as_str().unwrap(),
+                i["arguments"].as_str().unwrap()
+            )?;
+            for k in ["symbol", "relocation", "comment", "source"] {
+                if !i[k].is_null() {
+                    write!(w, "  ; {}", cell(k, &i[k]))?
+                }
+            }
+            writeln!(w)?
+        }
+    } else if cmd == "ir" || cmd == "cfg" {
+        writeln!(w, "function {:#x}", v["entry"].as_u64().unwrap_or_default())?;
+        for b in v["blocks"].as_array().into_iter().flatten() {
+            writeln!(w, "block {:#x}", b["address"].as_u64().unwrap_or_default())?;
+            for n in b["nodes"].as_array().into_iter().flatten() {
+                let name = n["dest"]
+                    .as_str()
+                    .unwrap_or(n["kind"].as_str().unwrap_or("?"));
+                writeln!(
+                    w,
+                    "  {}  {name} = {}  [{} bits]  {}",
+                    cell("", &n["id"]),
+                    ir_expr(&n["expr"]),
+                    n["expr"]["bits"],
+                    n["text"].as_str().map(printable).unwrap_or_default()
+                )?;
+            }
+            for edge in b["edges"].as_array().into_iter().flatten() {
+                writeln!(
+                    w,
+                    "  {} -> {}",
+                    cell("", &edge["kind"]),
+                    cell("address", &edge["target"])
+                )?;
+            }
+        }
+        if cmd == "cfg" {
+            for l in v["graph"]["loops"].as_array().into_iter().flatten() {
+                writeln!(
+                    w,
+                    "loop header={} latch={}",
+                    cell("address", &l["header"]),
+                    cell("address", &l["latch"])
+                )?;
+            }
+        }
+    } else if let Some(rows) = v.as_array() {
+        for v in rows {
+            row(w, v)?
+        }
+    } else if cmd == "info" {
+        if let Some(m) = v["header"].as_object() {
+            for (k, v) in m {
+                writeln!(w, "{k:12} {}", cell(k, v))?
+            }
+        }
+    } else {
+        serde_json::to_writer_pretty(&mut *w, &v)?;
+        writeln!(w)?;
+    }
+    if matches!(cmd, "decompile" | "disasm" | "cfg" | "info") {
+        for d in v[if cmd == "info" {
+            "warnings"
+        } else {
+            "diagnostics"
+        }]
+        .as_array()
+        .into_iter()
+        .flatten()
+        {
+            writeln!(w, "/* {} */", cell("", d))?
+        }
+    }
+    Ok(())
+}
