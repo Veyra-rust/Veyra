@@ -46,7 +46,7 @@ Inspect     info  headers  sections  segments  slices  symbols  imports  exports
 Analyze     functions  disasm  ir  cfg  decompile  callgraph  xrefs
 Navigate    --function NAME|ADDRESS, --at ADDRESS, --symbol NAME, map --file-offset N
 Range       disasm --start-address ADDRESS (inclusive), --stop-address ADDRESS (exclusive)
-Input       --arch arm64|arm64e|arm32|thumb|x86|x86-64, --raw, --base ADDRESS
+Input       --arch arm64|arm64e|arm32|thumb|x86|x86-64, --raw, --base ADDRESS, --snapshot
 Analysis    --workers N, --max-instructions N, --linear, --source, --debug-file FILE, --unoptimized
 Output      --format text|json, --json, --filter TEXT, --limit N, --min-length N
 Project     --project FILE, --cache-stats (stderr)
@@ -56,6 +56,7 @@ Addresses accept decimal or 0x-prefixed hexadecimal.";
 #[derive(Clone)]
 pub struct Options {
     pub load: LoadOptions,
+    pub input_mode: crate::image::InputMode,
     pub db: Option<PathBuf>,
     pub json: bool,
     pub at: Option<String>,
@@ -77,6 +78,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             load: LoadOptions::default(),
+            input_mode: crate::image::InputMode::Mapped,
             db: None,
             json: false,
             at: None,
@@ -163,6 +165,7 @@ pub fn parse(
             }
             "--file-offset" => o.file_offset = Some(number(&value()?)?),
             "--raw" => o.load.raw = true,
+            "--snapshot" => o.input_mode = crate::image::InputMode::Snapshot,
             "--arch" => o.load.arch = Some(value()?),
             "--base" => o.load.base = number(&value()?)?,
             "--project" => o.db = Some(value()?.into()),
@@ -332,7 +335,7 @@ fn disassembly<'a>(
     let companion = o
         .debug_file
         .as_ref()
-        .map(|p| metadata::debug_companion(&e.image, p))
+        .map(|p| metadata::debug_companion_with_mode(&e.image, p, o.input_mode))
         .transpose()?;
     let source = if o.source {
         Some(metadata::SourceMap::new(
@@ -375,6 +378,69 @@ fn printable(v: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Write large built-in listings incrementally, sharing the same row format as materialized queries.
+pub fn write_query(
+    w: &mut impl Write,
+    e: &mut Engine,
+    cmd: &str,
+    o: &Options,
+    seek: Option<u64>,
+) -> Result<()> {
+    if !matches!(cmd, "symbols" | "sections" | "strings") || e.components.metadata.contains_key(cmd)
+    {
+        let v = query(e, cmd, o, seek)?;
+        return print(w, cmd, v, o);
+    }
+    o.validate_range(cmd)?;
+    if o.json {
+        write!(w, "[")?;
+    }
+    let mut count = 0;
+    let mut emit = |v: Value| -> Result<bool> {
+        if o.filter
+            .as_ref()
+            .is_some_and(|s| !v.to_string().contains(s))
+        {
+            return Ok(true);
+        }
+        if o.json {
+            if count != 0 {
+                write!(w, ",")?;
+            }
+            serde_json::to_writer(&mut *w, &v)?;
+        } else {
+            row(w, &v)?;
+        }
+        count += 1;
+        Ok(count < o.limit)
+    };
+    if o.limit > 0 {
+        match cmd {
+            "strings" => metadata::visit_strings(&e.image, o.min, emit)?,
+            "symbols" => {
+                for s in &e.image.symbols {
+                    analysis::checkpoint()?;
+                    if !emit(json!(s))? {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                for s in &e.image.sections {
+                    analysis::checkpoint()?;
+                    if !emit(json!(s))? {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if o.json {
+        writeln!(w, "]")?;
+    }
+    Ok(())
 }
 fn cell(k: &str, v: &Value) -> String {
     if v.is_null() {

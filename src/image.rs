@@ -1,9 +1,9 @@
 use crate::{Result, bounded};
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapMut};
 use object::read::macho::{FatArch, MachHeader, MachOFatFile32, MachOFatFile64};
 use object::{Architecture, FileKind, Object, ObjectSection, ObjectSegment, ObjectSymbol};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs::File, path::Path, sync::OnceLock};
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path, sync::OnceLock};
 
 #[derive(Clone, Default, Debug)]
 pub struct LoadOptions {
@@ -85,13 +85,31 @@ impl std::ops::Deref for Image {
         &self.layout
     }
 }
-pub(crate) fn map_file(path: &Path) -> Result<Mmap> {
-    let file = File::open(path)?;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum InputMode {
+    #[default]
+    Mapped,
+    Snapshot,
+}
+pub(crate) fn map_file(path: &Path, mode: InputMode) -> Result<Mmap> {
+    let mut file = File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > 16 << 30 {
         return Err("expected a nonempty regular file of at most 16 GiB".into());
     }
-    // Input files must remain unmodified for the lifetime of the read-only mapping.
+    if mode == InputMode::Snapshot {
+        let mut copy = MmapMut::map_anon(usize::try_from(meta.len())?)?;
+        for chunk in copy.chunks_mut(1 << 20) {
+            crate::analysis::checkpoint()?;
+            file.read_exact(chunk)?;
+        }
+        let after = file.metadata()?;
+        if meta.len() != after.len() || meta.modified().ok() != after.modified().ok() {
+            return Err("input changed while taking a snapshot".into());
+        }
+        return Ok(copy.make_read_only()?);
+    }
+    // Mapped mode requires a stable input. Snapshot mode owns its backing bytes.
     Ok(unsafe { Mmap::map(&file)? })
 }
 pub(crate) fn digest(data: &[u8]) -> String {
@@ -472,7 +490,10 @@ impl Image {
         })
     }
     pub fn open(path: &Path, o: &LoadOptions) -> Result<Self> {
-        FileLoader.load(map_file(path)?, o)
+        Self::open_with_mode(path, o, InputMode::Mapped)
+    }
+    pub fn open_with_mode(path: &Path, o: &LoadOptions, mode: InputMode) -> Result<Self> {
+        FileLoader.load(map_file(path, mode)?, o)
     }
     pub fn data(&self) -> &[u8] {
         range(&self.map, self.header.slice.offset, self.header.slice.size).expect("validated slice")

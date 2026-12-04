@@ -1,0 +1,598 @@
+{
+  "scalar": {
+    "before": {
+      "os": "macOS-27.3-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+      "functions_generated": 8192,
+      "input": "fixture",
+      "sha256": "81d5e5c2f01e8ff61f4a475dbec7bca484833b1a3a1fcfb1bef554c79693b0aa",
+      "binary_bytes": 417256,
+      "max_instructions": 128,
+      "samples": 3,
+      "measurements": {
+        "info": {
+          "median_ms": 11.871416,
+          "peak_rss_bytes": 11943936,
+          "latencies_ms": [
+            31.608792,
+            10.931125,
+            11.871416
+          ]
+        },
+        "sections": {
+          "median_ms": 11.170709,
+          "peak_rss_bytes": 11943936,
+          "latencies_ms": [
+            11.231542,
+            10.254291,
+            11.170709
+          ]
+        },
+        "symbols": {
+          "median_ms": 24.833208,
+          "peak_rss_bytes": 20086784,
+          "latencies_ms": [
+            24.42475,
+            24.833208,
+            27.2755
+          ]
+        },
+        "symbols_first_50": {
+          "median_ms": 14.572042,
+          "peak_rss_bytes": 18202624,
+          "latencies_ms": [
+            12.746083,
+            14.572042,
+            14.594625
+          ]
+        },
+        "strings_first_50": {
+          "median_ms": 10.470625,
+          "peak_rss_bytes": 11943936,
+          "latencies_ms": [
+            10.326208,
+            11.168459,
+            10.470625
+          ]
+        },
+        "truncated_header": {
+          "median_ms": 5.39975,
+          "peak_rss_bytes": 5881856,
+          "latencies_ms": [
+            5.39975,
+            4.454375,
+            7.13025
+          ]
+        },
+        "functions_1_workers": {
+          "median_ms": 112.158083,
+          "peak_rss_bytes": 21004288,
+          "latencies_ms": [
+            112.705625,
+            108.997583,
+            112.158083
+          ]
+        },
+        "functions_2_workers": {
+          "median_ms": 80.576083,
+          "peak_rss_bytes": 21086208,
+          "latencies_ms": [
+            82.236542,
+            80.576083,
+            79.104208
+          ]
+        },
+        "functions_4_workers": {
+          "median_ms": 74.326292,
+          "peak_rss_bytes": 21364736,
+          "latencies_ms": [
+            72.386333,
+            74.326292,
+            119.301208
+          ]
+        },
+        "decompile_leaf": {
+          "median_ms": 14.922417,
+          "peak_rss_bytes": 14794752,
+          "latencies_ms": [
+            15.102709,
+            14.922417,
+            11.872292
+          ]
+        },
+        "project_cold": {
+          "median_ms": 834.078625,
+          "peak_rss_bytes": 35504128,
+          "latencies_ms": [
+            817.585708,
+            834.078625,
+            834.288167
+          ]
+        },
+        "project_warm": {
+          "median_ms": 26.062459,
+          "peak_rss_bytes": 20168704,
+          "latencies_ms": [
+            26.062459,
+            27.213,
+            25.675833
+          ]
+        },
+        "nm_symbols": {
+          "median_ms": 17.755709,
+          "peak_rss_bytes": 7913472,
+          "latencies_ms": [
+            37.504084,
+            15.284584,
+            17.755709
+          ]
+        },
+        "rabin2_symbols": {
+          "median_ms": 124.259334,
+          "peak_rss_bytes": 33177600,
+          "latencies_ms": [
+            311.773,
+            124.259334,
+            112.752125
+          ]
+        },
+        "rz-bin_symbols": {
+          "median_ms": 76.560292,
+          "peak_rss_bytes": 22970368,
+          "latencies_ms": [
+            334.342333,
+            76.560292,
+            75.9475
+          ]
+        }
+      }
+    },
+    "after": {
+      "os": "macOS-27.3-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+      "functions_generated": 8192,
+      "input": "fixture",
+      "sha256": "81d5e5c2f01e8ff61f4a475dbec7bca484833b1a3a1fcfb1bef554c79693b0aa",
+      "binary_bytes": 417256,
+      "max_instructions": 128,
+      "samples": 3,
+      "measurements": {
+        "info": {
+          "median_ms": 10.415416,
+          "peak_rss_bytes": 11845632,
+          "latencies_ms": [
+            313.181042,
+            10.2125,
+            10.415416
+          ]
+        },
+        "sections": {
+          "median_ms": 11.348209,
+          "peak_rss_bytes": 11780096,
+          "latencies_ms": [
+            11.822958,
+            10.130209,
+            11.348209
+          ]
+        },
+        "symbols": {
+          "median_ms": 25.111875,
+          "peak_rss_bytes": 11829248,
+          "latencies_ms": [
+            25.111875,
+            24.411625,
+            25.638541
+          ]
+        },
+        "symbols_first_50": {
+          "median_ms": 9.870458,
+          "peak_rss_bytes": 11763712,
+          "latencies_ms": [
+            10.012416,
+            9.870125,
+            9.870458
+          ]
+        },
+        "strings_first_50": {
+          "median_ms": 9.47825,
+          "peak_rss_bytes": 11845632,
+          "latencies_ms": [
+            10.196167,
+            9.47825,
+            9.176625
+          ]
+        },
+        "truncated_header": {
+          "median_ms": 5.09675,
+          "peak_rss_bytes": 5849088,
+          "latencies_ms": [
+            5.289458,
+            5.09675,
+            4.748541
+          ]
+        },
+        "functions_1_workers": {
+          "median_ms": 106.336792,
+          "peak_rss_bytes": 20758528,
+          "latencies_ms": [
+            105.138375,
+            106.336792,
+            126.154709
+          ]
+        },
+        "functions_2_workers": {
+          "median_ms": 76.765584,
+          "peak_rss_bytes": 20824064,
+          "latencies_ms": [
+            84.853459,
+            75.214917,
+            76.765584
+          ]
+        },
+        "functions_4_workers": {
+          "median_ms": 65.348625,
+          "peak_rss_bytes": 21069824,
+          "latencies_ms": [
+            70.143791,
+            65.348625,
+            63.435166
+          ]
+        },
+        "decompile_leaf": {
+          "median_ms": 9.661083,
+          "peak_rss_bytes": 13074432,
+          "latencies_ms": [
+            9.65325,
+            10.325291,
+            9.661083
+          ]
+        },
+        "project_cold": {
+          "median_ms": 747.686375,
+          "peak_rss_bytes": 34406400,
+          "latencies_ms": [
+            680.037834,
+            747.686375,
+            844.3475
+          ]
+        },
+        "project_warm": {
+          "median_ms": 25.519583,
+          "peak_rss_bytes": 20365312,
+          "latencies_ms": [
+            34.927667,
+            25.21,
+            25.519583
+          ]
+        },
+        "nm_symbols": {
+          "median_ms": 14.475208,
+          "peak_rss_bytes": 7913472,
+          "latencies_ms": [
+            35.51325,
+            14.370916,
+            14.475208
+          ]
+        },
+        "rabin2_symbols": {
+          "median_ms": 107.941417,
+          "peak_rss_bytes": 33734656,
+          "latencies_ms": [
+            292.772375,
+            107.941417,
+            106.872167
+          ]
+        },
+        "rz-bin_symbols": {
+          "median_ms": 73.000542,
+          "peak_rss_bytes": 23396352,
+          "latencies_ms": [
+            296.905833,
+            71.200875,
+            73.000542
+          ]
+        }
+      }
+    }
+  },
+  "capstone": {
+    "before": {
+      "os": "macOS-27.3-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+      "functions_generated": null,
+      "input": "libcapstone.5.dylib",
+      "sha256": "c2c8c2e2f8f8c64c2bad76956e51e65d207e205311f2e15160d22300e415e8ea",
+      "binary_bytes": 7099920,
+      "max_instructions": 128,
+      "samples": 3,
+      "measurements": {
+        "info": {
+          "median_ms": 7.073833,
+          "peak_rss_bytes": 7700480,
+          "latencies_ms": [
+            7.656625,
+            6.941625,
+            7.073833
+          ]
+        },
+        "sections": {
+          "median_ms": 6.378875,
+          "peak_rss_bytes": 7716864,
+          "latencies_ms": [
+            6.378875,
+            6.085667,
+            8.324875
+          ]
+        },
+        "symbols": {
+          "median_ms": 13.692125,
+          "peak_rss_bytes": 10715136,
+          "latencies_ms": [
+            14.13825,
+            13.692125,
+            13.305958
+          ]
+        },
+        "symbols_first_50": {
+          "median_ms": 8.405875,
+          "peak_rss_bytes": 10862592,
+          "latencies_ms": [
+            8.547542,
+            8.093084,
+            8.405875
+          ]
+        },
+        "strings_first_50": {
+          "median_ms": 6.573625,
+          "peak_rss_bytes": 7733248,
+          "latencies_ms": [
+            6.573625,
+            6.620958,
+            6.310083
+          ]
+        },
+        "truncated_header": {
+          "median_ms": 5.2985,
+          "peak_rss_bytes": 5881856,
+          "latencies_ms": [
+            5.2985,
+            6.299,
+            5.282167
+          ]
+        },
+        "functions_1_workers": {
+          "median_ms": 95.74075,
+          "peak_rss_bytes": 16105472,
+          "latencies_ms": [
+            95.74075,
+            97.924666,
+            92.259667
+          ]
+        },
+        "functions_2_workers": {
+          "median_ms": 62.347375,
+          "peak_rss_bytes": 16023552,
+          "latencies_ms": [
+            62.213,
+            62.347375,
+            80.902917
+          ]
+        },
+        "functions_4_workers": {
+          "median_ms": 47.65775,
+          "peak_rss_bytes": 16007168,
+          "latencies_ms": [
+            47.618,
+            47.65775,
+            48.392583
+          ]
+        },
+        "decompile_leaf": {
+          "median_ms": 7.431708,
+          "peak_rss_bytes": 8994816,
+          "latencies_ms": [
+            7.431708,
+            6.449292,
+            7.824
+          ]
+        },
+        "project_cold": {
+          "median_ms": 191.867334,
+          "peak_rss_bytes": 38092800,
+          "latencies_ms": [
+            191.867334,
+            227.935708,
+            187.985667
+          ]
+        },
+        "project_warm": {
+          "median_ms": 29.31425,
+          "peak_rss_bytes": 21561344,
+          "latencies_ms": [
+            29.238958,
+            29.85525,
+            29.31425
+          ]
+        },
+        "nm_symbols": {
+          "median_ms": 14.894584,
+          "peak_rss_bytes": 5242880,
+          "latencies_ms": [
+            14.894584,
+            14.866084,
+            15.015375
+          ]
+        },
+        "rabin2_symbols": {
+          "median_ms": 200.973083,
+          "peak_rss_bytes": 29638656,
+          "latencies_ms": [
+            200.973083,
+            215.09775,
+            187.554875
+          ]
+        },
+        "rz-bin_symbols": {
+          "median_ms": 73.412292,
+          "peak_rss_bytes": 53198848,
+          "latencies_ms": [
+            80.764417,
+            73.412292,
+            73.110375
+          ]
+        }
+      }
+    },
+    "after": {
+      "os": "macOS-27.3-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+      "functions_generated": null,
+      "input": "libcapstone.5.dylib",
+      "sha256": "c2c8c2e2f8f8c64c2bad76956e51e65d207e205311f2e15160d22300e415e8ea",
+      "binary_bytes": 7099920,
+      "max_instructions": 128,
+      "samples": 3,
+      "measurements": {
+        "info": {
+          "median_ms": 6.49775,
+          "peak_rss_bytes": 7618560,
+          "latencies_ms": [
+            7.364625,
+            6.205208,
+            6.49775
+          ]
+        },
+        "sections": {
+          "median_ms": 6.672875,
+          "peak_rss_bytes": 7569408,
+          "latencies_ms": [
+            7.4065,
+            6.672875,
+            6.519375
+          ]
+        },
+        "symbols": {
+          "median_ms": 16.195125,
+          "peak_rss_bytes": 7700480,
+          "latencies_ms": [
+            14.152917,
+            16.195125,
+            17.646958
+          ]
+        },
+        "symbols_first_50": {
+          "median_ms": 7.285333,
+          "peak_rss_bytes": 7553024,
+          "latencies_ms": [
+            8.069541,
+            6.615542,
+            7.285333
+          ]
+        },
+        "strings_first_50": {
+          "median_ms": 6.105583,
+          "peak_rss_bytes": 7569408,
+          "latencies_ms": [
+            5.9275,
+            6.105583,
+            8.27775
+          ]
+        },
+        "truncated_header": {
+          "median_ms": 5.380125,
+          "peak_rss_bytes": 5849088,
+          "latencies_ms": [
+            5.380125,
+            5.560708,
+            4.999875
+          ]
+        },
+        "functions_1_workers": {
+          "median_ms": 94.648375,
+          "peak_rss_bytes": 15826944,
+          "latencies_ms": [
+            94.648375,
+            111.556667,
+            90.794459
+          ]
+        },
+        "functions_2_workers": {
+          "median_ms": 59.85475,
+          "peak_rss_bytes": 15876096,
+          "latencies_ms": [
+            59.774875,
+            59.85475,
+            60.340083
+          ]
+        },
+        "functions_4_workers": {
+          "median_ms": 50.169583,
+          "peak_rss_bytes": 16154624,
+          "latencies_ms": [
+            49.128166,
+            50.169583,
+            52.430209
+          ]
+        },
+        "decompile_leaf": {
+          "median_ms": 6.150667,
+          "peak_rss_bytes": 8994816,
+          "latencies_ms": [
+            6.221541,
+            6.00475,
+            6.150667
+          ]
+        },
+        "project_cold": {
+          "median_ms": 177.542708,
+          "peak_rss_bytes": 38305792,
+          "latencies_ms": [
+            177.542708,
+            194.656625,
+            170.723542
+          ]
+        },
+        "project_warm": {
+          "median_ms": 27.096959,
+          "peak_rss_bytes": 21413888,
+          "latencies_ms": [
+            27.096959,
+            27.046916,
+            27.706541
+          ]
+        },
+        "nm_symbols": {
+          "median_ms": 12.88025,
+          "peak_rss_bytes": 5226496,
+          "latencies_ms": [
+            13.4405,
+            12.88025,
+            12.209708
+          ]
+        },
+        "rabin2_symbols": {
+          "median_ms": 178.980166,
+          "peak_rss_bytes": 29556736,
+          "latencies_ms": [
+            180.846209,
+            178.980166,
+            178.825875
+          ]
+        },
+        "rz-bin_symbols": {
+          "median_ms": 68.106208,
+          "peak_rss_bytes": 53018624,
+          "latencies_ms": [
+            69.709167,
+            67.7755,
+            68.106208
+          ]
+        }
+      }
+    }
+  }
+}

@@ -85,26 +85,48 @@ fn elf_segments<E: FileHeader>(f: &ElfFile<'_, E>, off: u64) -> Result<Value> {
 }
 pub fn strings(image: &Image, min: usize, limit: usize) -> Result<Value> {
     let mut out = vec![];
+    if limit > 0 {
+        visit_strings(image, min, |row| {
+            out.push(row);
+            Ok(out.len() < limit)
+        })?;
+    }
+    Ok(Value::Array(out))
+}
+
+/// Visit printable runs in file order. A false return ends the scan immediately.
+pub fn visit_strings(
+    image: &Image,
+    min: usize,
+    mut visit: impl FnMut(Value) -> Result<bool>,
+) -> Result<()> {
     for sec in &image.sections {
         crate::analysis::checkpoint()?;
         let data = image.bytes(sec);
         let mut i = 0;
         while i < data.len() {
+            if i & 0xffff == 0 {
+                crate::analysis::checkpoint()?;
+            }
             let start = i;
             while i < data.len() && (0x20..=0x7e).contains(&data[i]) {
-                i += 1
-            }
-            if i - start >= min {
-                out.push(json!({"address":sec.address.checked_add(start as u64),"file_offset":sec.file_offset.map(|off|off+start as u64),"section":sec.name,
-                "string":text(&data[start..i.min(start+4096)]),"length":i-start}));
-                if out.len() >= limit {
-                    return Ok(json!(out));
+                i += 1;
+                if i & 0xffff == 0 {
+                    crate::analysis::checkpoint()?;
                 }
+            }
+            if i - start >= min
+                && !visit(
+                    json!({"address":sec.address.checked_add(start as u64),"file_offset":sec.file_offset.map(|off|off+start as u64),"section":sec.name,
+                "string":text(&data[start..i.min(start+4096)]),"length":i-start}),
+                )?
+            {
+                return Ok(());
             }
             i += 1
         }
     }
-    Ok(json!(out))
+    Ok(())
 }
 fn runtime(image: &Image) -> Result<Value> {
     let runtime = crate::runtime::Runtime::new(image)?;
@@ -317,12 +339,20 @@ pub fn mappings(image: &Image, address: Option<u64>, offset: Option<u64>) -> Res
     Ok(json!(rows))
 }
 pub fn debug_companion(image: &Image, path: &std::path::Path) -> Result<Image> {
-    let companion = Image::open(
+    debug_companion_with_mode(image, path, crate::image::InputMode::Mapped)
+}
+pub fn debug_companion_with_mode(
+    image: &Image,
+    path: &std::path::Path,
+    mode: crate::image::InputMode,
+) -> Result<Image> {
+    let companion = Image::open_with_mode(
         path,
         &crate::image::LoadOptions {
             arch: Some(image.header.arch.clone()),
             ..Default::default()
         },
+        mode,
     )?;
     let f = image.object()?;
     let dbg = companion.object()?;

@@ -438,6 +438,43 @@ fn malformed_headers_fail_cleanly() {
     }
 }
 #[test]
+fn snapshot_bytes_survive_rewrite_and_truncation() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("changing.bin");
+    fs::write(&path, [0x90, 0xc3]).unwrap();
+    let load = LoadOptions {
+        raw: true,
+        arch: Some("x86-64".into()),
+        base: 0x1000,
+    };
+    let image = Image::open_with_mode(&path, &load, veyra::image::InputMode::Snapshot).unwrap();
+    fs::write(&path, []).unwrap();
+    assert_eq!(image.data(), [0x90, 0xc3]);
+    assert_eq!(
+        analysis::linear(&image, 0x1000, 2).unwrap()[1].mnemonic,
+        "ret"
+    );
+}
+#[test]
+fn streamed_strings_preserve_filter_order_limits_and_json_escaping() {
+    let (dir, _) = raw(
+        b"skip!\0match \"one\"\0skip too\0match two\0match three",
+        "x86-64",
+    );
+    let path = dir.path().join("sample.bin");
+    let args = ["--snapshot", "--filter", "match", "--limit", "2"];
+    let v = cli(&path, "strings", &args);
+    assert_eq!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["string"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["match \"one\"", "match two"]
+    );
+    assert_eq!(cli(&path, "strings", &["--filter", "absent"]), json!([]));
+}
+#[test]
 fn worker_count_changes_no_results() {
     // call leaf; ret; leaf: mov eax,11; ret
     let (d, _) = raw(&[0xe8, 1, 0, 0, 0, 0xc3, 0xb8, 11, 0, 0, 0, 0xc3], "x86-64");

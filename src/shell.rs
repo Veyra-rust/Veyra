@@ -115,7 +115,13 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
         Ok(())
     }
     fn open(path: &str, o: &Options) -> Result<(Engine, Option<u64>)> {
-        let e = Engine::open(Path::new(path), &o.load, o.db.as_deref())?;
+        let e = Engine::with_input_mode(
+            Path::new(path),
+            &o.load,
+            o.db.as_deref(),
+            Default::default(),
+            o.input_mode,
+        )?;
         let seek = e
             .project
             .as_ref()
@@ -248,8 +254,7 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
                             } else if !args.is_empty() {
                                 return Err("unexpected positional argument".into());
                             }
-                            let v = cli::query(e, cmd, &o, seek)?;
-                            cli::print(&mut w, cmd, v, &o)?
+                            cli::write_query(&mut w, e, cmd, &o, seek)?
                         }
                     }
                 }

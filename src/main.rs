@@ -41,9 +41,14 @@ fn run() -> Result<()> {
     if !cli::COMMANDS.contains(&cmd) || positionals.len() != 1 {
         return Err("usage: vra <command> <file> [options] (see vra help)".into());
     }
-    let mut e = Engine::open(positionals[0].as_ref(), &o.load, o.db.as_deref())?;
-    let v = cli::query(&mut e, cmd, &o, None)?;
-    cli::print(&mut std::io::stdout().lock(), cmd, v, &o)?;
+    let mut e = Engine::with_input_mode(
+        positionals[0].as_ref(),
+        &o.load,
+        o.db.as_deref(),
+        Default::default(),
+        o.input_mode,
+    )?;
+    cli::write_query(&mut std::io::stdout().lock(), &mut e, cmd, &o, None)?;
     if o.stats {
         eprintln!("cache hits={} misses={}", e.hits, e.misses)
     }

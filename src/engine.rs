@@ -56,7 +56,16 @@ impl Engine {
         db: Option<&Path>,
         components: Components,
     ) -> Result<Self> {
-        let map = crate::image::map_file(path)?;
+        Self::with_input_mode(path, o, db, components, crate::image::InputMode::Mapped)
+    }
+    pub fn with_input_mode(
+        path: &Path,
+        o: &LoadOptions,
+        db: Option<&Path>,
+        components: Components,
+        mode: crate::image::InputMode,
+    ) -> Result<Self> {
+        let map = crate::image::map_file(path, mode)?;
         let mut project = db
             .map(|p| {
                 (components.storage)(

@@ -100,3 +100,9 @@ vra decompile build/sample --function add_three --project build/sample.vra.sqlit
 ```
 
 Use `set workers 4`, `set budget 16000` or `set format json` in the shell to persist an image-specific default. The shell restores saved settings on open. Options on individual analysis commands override the session defaults.
+
+### Working with changing inputs and large listings
+
+Pass `--snapshot` to copy the input into a private read-only mapping before analysis. After capture, another process can rewrite or truncate the source file while the session continues to use the captured bytes. The copy costs memory proportional to file size. A short read or an observed size or modification-time change during capture produces an error. A consistent point-in-time capture of a file under concurrent writes requires the writer or filesystem to supply one.
+
+The CLI and shell stream built-in `symbols`, `sections` and `strings` rows as they are found. Filtering precedes the output limit. JSON consumers should check the exit status before accepting the full array when a command is interrupted.

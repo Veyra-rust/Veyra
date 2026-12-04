@@ -47,3 +47,17 @@ python3 benches/commands.py --vra target/release/vra --samples 9 --functions 512
 ```
 
 The command harness uses Python 3, Clang and POSIX wait4. It includes external symbol tools when available.
+
+## Larger inputs and bounded listings
+
+A second M4 run used a generated binary with 8,192 functions (417,256 bytes) and the installed Capstone 5.0.9 Mach-O library (7,099,920 bytes). Each measurement ran three fresh processes. The traversal budget was 128 instructions per function. The first run measured the implementation that collected all symbol rows. The second streamed matching rows to the writer. Both runs used identical input hashes. The data includes peak process RSS, cold and warm SQLite indexing, one/two/four-worker indexing, string listings and rejection of a 12-byte truncated header. [Input hashes, environment and individual timings](../benches/results/large-inputs-m4.json)
+
+| First 50 symbols as JSON | Median before | Median after | Peak RSS before | Peak RSS after |
+| --- | ---: | ---: | ---: | ---: |
+| Generated binary | 14.57 ms | 9.87 ms | 17.36 MiB | 11.22 MiB |
+| Capstone library | 8.41 ms | 7.29 ms | 10.36 MiB | 7.20 MiB |
+
+```sh
+python3 benches/commands.py --functions 8192 --samples 3 --max-instructions 128
+python3 benches/commands.py --binary /path/to/libcapstone.5.dylib --function cs_version --samples 3 --max-instructions 128
+```
