@@ -17,6 +17,8 @@ pub const COMMANDS: &[&str] = &[
     "fixups",
     "pac",
     "debug",
+    "types",
+    "signature",
     "metadata",
     "relocations",
     "strings",
@@ -43,7 +45,7 @@ vra open [file] [options]              interactive shell or commands on stdin
 
 Inspect     info  headers  sections  segments  slices  symbols  imports  exports  libraries
             commands  fixups  pac  metadata  relocations  debug  strings
-Analyze     functions  disasm  ir  cfg  decompile  callgraph  xrefs
+Analyze     functions  disasm  ir  cfg  decompile  callgraph  xrefs  types  signature
 Navigate    --function NAME|ADDRESS, --at ADDRESS, --symbol NAME, map --file-offset N
 Range       disasm --start-address ADDRESS (inclusive), --stop-address ADDRESS (exclusive)
 Input       --arch arm64|arm64e|arm32|thumb|x86|x86-64, --raw, --base ADDRESS, --snapshot
@@ -203,6 +205,7 @@ pub fn address(e: &Engine, o: &Options, seek: Option<u64>) -> Result<u64> {
 pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Result<Value> {
     o.validate_range(cmd)?;
     let result = match cmd {
+        "types" => debug_declarations(e, o, None)?,
         "map" => metadata::mappings(
             &e.image,
             if o.file_offset.is_none() {
@@ -248,7 +251,7 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
             }
             json!(rows)
         }
-        "disasm" | "decompile" | "cfg" | "ir" => {
+        "disasm" | "decompile" | "cfg" | "ir" | "signature" => {
             let a = match o.start_address {
                 Some(start) => start,
                 None => address(e, o, seek)?,
@@ -300,8 +303,15 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                         let p = e.ir(&f, o.budget, o.opt)?;
                         if cmd == "ir" {
                             json!(p)
+                        } else if cmd == "signature" {
+                            json!({"address":a, "inferred":p.signature, "recorded":debug_declarations(e,o,Some(a))?})
                         } else {
-                            json!(e.components.renderer.render(&f, &p, &e.name(a)))
+                            let mut output =
+                                json!(e.components.renderer.render(&f, &p, &e.name(a)));
+                            if o.source {
+                                output["recorded_signatures"] = debug_declarations(e, o, Some(a))?;
+                            }
+                            output
                         }
                     }
                 }
@@ -326,6 +336,26 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
         }
     };
     Ok(result)
+}
+fn debug_declarations(e: &Engine, o: &Options, address: Option<u64>) -> Result<Value> {
+    let companion = o
+        .debug_file
+        .as_ref()
+        .map(|p| metadata::debug_companion_with_mode(&e.image, p, o.input_mode))
+        .transpose()?;
+    let image = companion.as_ref().unwrap_or(&e.image);
+    if image.header.format == "Raw" {
+        return Ok(json!([]));
+    }
+    if image.header.kind == "Relocatable" {
+        return Err("DWARF declaration lookup requires a linked image".into());
+    }
+    let index = crate::debug_types::Index::read(image, address)?;
+    Ok(if address.is_some() {
+        index.signatures()
+    } else {
+        index.catalog()
+    })
 }
 fn disassembly<'a>(
     e: &Engine,

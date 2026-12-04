@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -126,6 +127,44 @@ def verify_stripped_dispatch(vra, cc, linker, root):
     print("stripped switches, tail transfers and damaged tables passed")
 
 
+def verify_debug_declarations(vra, cc, linker, root):
+    obj, out = root / "declarations.o", root / "declarations"
+    run(cc, "-target", TARGETS[0][0], "-O1", "-g", "-c", ROOT / "tests/fixtures/declarations.c", "-o", obj)
+    baseline = None
+    for compression in ("none", "zlib", "zstd"):
+        run(linker, "--compress-debug-sections=" + compression, "-e", "score", obj, "-o", out)
+        rows = inspect(vra, "types", out)
+        pair, = [r for r in rows if r["kind"] == "structure_type" and r["name"] == "Pair"]
+        assert pair["byte_size"] == 16
+        assert [(m["name"], m["member_offset"]) for m in pair["children"]] == [("first", 0), ("label", 8)]
+        mode, = [r for r in rows if r["name"] == "Mode" and r["kind"] == "enumeration_type"]
+        assert [(v["name"], v["constant"]) for v in mode["children"]] == [("quiet", 2), ("verbose", 7)]
+        signature = inspect(vra, "signature", out, "--function", "score")
+        decl, = signature["recorded"]
+        assert decl["name"] == "score" and decl["variadic"] and decl["type_name"] == "unsigned int"
+        assert [(p["name"], p["type_name"]) for p in decl["parameters"]] == [("pair", "Pair const *"), ("mode", "Mode")]
+        source = inspect(vra, "disasm", out, "--source")["instructions"]
+        assert any((i.get("source") or {}).get("line") for i in source)
+        assert inspect(vra, "decompile", out, "--source")["recorded_signatures"] == [decl]
+        if baseline is None:
+            baseline = (rows, signature, source)
+        assert (rows, signature, source) == baseline
+        if compression != "none":
+            data = bytearray(out.read_bytes())
+            section_table, = struct.unpack_from("<Q", data, 40)
+            stride, count = struct.unpack_from("<HH", data, 58)
+            headers = [section_table + i * stride for i in range(count)]
+            compressed = [h for h in headers if struct.unpack_from("<Q", data, h + 8)[0] & 0x800]
+            assert compressed, compression
+            for h in compressed:
+                offset, = struct.unpack_from("<Q", data, h + 24)
+                struct.pack_into("<Q", data, offset + 8, 1 << 40)
+            out.write_bytes(data)
+            reject = subprocess.run([vra, "types", out], capture_output=True)
+            assert reject.returncode == 1 and b"expansion limit" in reject.stderr
+    print("DWARF aggregate layout, enum values, variadic signature, compressed source lines and bounds passed")
+
+
 def main():
     opts = argparse.ArgumentParser()
     opts.add_argument("--vra", default=str(ROOT / "target/debug/vra"))
@@ -168,7 +207,6 @@ def main():
         run(args.cc, "-target", TARGETS[3][0], "-mthumb", "-O2", "-c", SOURCE, "-o", thumb)
         verify_leaf(vra, thumb, "thumb", "Elf", 2)
         # FAT header with two naturally aligned Mach-O slices, independent of host lipo.
-        import struct
         slices = [(0x1000007, 3, objects["x86_64-apple-darwin"].read_bytes()),
                   (0x100000c, 0, objects["arm64-apple-darwin"].read_bytes())]
         data = bytearray(4096)
@@ -212,6 +250,7 @@ def main():
             out = root / tool
             if tool == "ld.lld":
                 verify_stripped_dispatch(vra, args.cc, linker, root)
+                verify_debug_declarations(vra, args.cc, linker, root)
                 run(linker, "-e", "entry", "-o", out, objects[TARGETS[0][0]])
                 lines = inspect(vra, "disasm", out, "--function", "add_three", "--source")
                 assert any((i.get("source") or {}).get("line") for i in lines["instructions"])

@@ -278,26 +278,13 @@ pub fn inspect(image: &Image, command: &str) -> Result<Value> {
     }
     Ok(json!(rows))
 }
-pub struct SourceMap<'a>(addr2line::Context<gimli::EndianSlice<'a, gimli::RunTimeEndian>>);
+pub struct SourceMap<'a>(addr2line::Context<crate::dwarf::Reader<'a>>);
 impl<'a> SourceMap<'a> {
     pub fn new(image: &'a Image) -> Result<Self> {
         if image.header.kind == "Relocatable" {
             return Err("source lookup requires a linked address space".into());
         }
-        let f = image.object()?;
-        let e = if image.header.big_endian {
-            gimli::RunTimeEndian::Big
-        } else {
-            gimli::RunTimeEndian::Little
-        };
-        let dwarf = gimli::Dwarf::load(|id| -> Result<_> {
-            let data = f
-                .section_by_name(id.name())
-                .map(|s| s.data())
-                .transpose()?
-                .unwrap_or(&[]);
-            Ok(gimli::EndianSlice::new(data, e))
-        })?;
+        let dwarf = crate::dwarf::load(image)?;
         Ok(Self(addr2line::Context::from_dwarf(dwarf)?))
     }
     pub fn location(&self, address: u64) -> Result<Option<Value>> {

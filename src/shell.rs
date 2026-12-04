@@ -247,7 +247,7 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
                             if args.len() == 1
                                 && matches!(
                                     cmd.as_str(),
-                                    "cfg" | "disasm" | "ir" | "decompile" | "xrefs"
+                                    "cfg" | "disasm" | "ir" | "decompile" | "xrefs" | "signature"
                                 )
                             {
                                 o.at = Some(args[0].clone())

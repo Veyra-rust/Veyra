@@ -33,7 +33,9 @@ pub mod render;
 pub mod shell;
 
 pub mod components;
+mod debug_types;
 mod discovery;
+mod dwarf;
 mod headers;
 mod runtime;
 pub mod types;

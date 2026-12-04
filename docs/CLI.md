@@ -106,3 +106,9 @@ Use `set workers 4`, `set budget 16000` or `set format json` in the shell to per
 Pass `--snapshot` to copy the input into a private read-only mapping before analysis. After capture, another process can rewrite or truncate the source file while the session continues to use the captured bytes. The copy costs memory proportional to file size. A short read or an observed size or modification-time change during capture produces an error. A consistent point-in-time capture of a file under concurrent writes requires the writer or filesystem to supply one.
 
 The CLI and shell stream built-in `symbols`, `sections` and `strings` rows as they are found. Filtering precedes the output limit. JSON consumers should check the exit status before accepting the full array when a command is interrupted.
+
+### Source declarations
+
+`vra types FILE --json` reads linked DWARF type records. Each record includes its debug-info offset, underlying type reference when available, size and immediate children. Member offsets, bit fields, enum values and array bounds are retained when encoded as constants. A null dynamic attribute denotes a value the reader could not evaluate.
+
+`vra signature FILE --function NAME --json` returns the ABI-inferred register signature and the DWARF declarations whose recorded address ranges cover the selected address. Declarations include named parameters, type references, return type and the variadic marker. `vra decompile FILE --function NAME --source --json` includes the same declarations alongside the pseudocode. All three commands accept `--debug-file` for a matching linked companion. Source queries support ordinary, zlib and Zstandard-compressed DWARF sections. Expansion is limited to 128 MiB per section and 512 MiB per query.

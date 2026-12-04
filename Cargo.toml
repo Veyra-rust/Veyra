@@ -12,7 +12,7 @@ name = "vra"
 path = "src/main.rs"
 
 [dependencies]
-object = { version = "0.40", default-features = false, features = ["std", "read_core", "elf", "macho", "pe", "coff", "unaligned"] }
+object = { version = "0.40", default-features = false, features = ["std", "read_core", "elf", "macho", "pe", "coff", "unaligned", "compression"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 memmap2 = "0.9"
@@ -22,7 +22,8 @@ rayon = "1.10"
 ctrlc = "3.4"
 shell-words = "1.1"
 hmac-sha256 = "1.1"
-gimli = { version = "0.34", default-features = false, features = ["read"] }
+gimli = { version = "0.34", default-features = false, features = ["read", "endian-reader", "std"] }
+ruzstd = "0.9"
 addr2line = { version = "0.27", default-features = false }
 
 [profile.release]
