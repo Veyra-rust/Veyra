@@ -605,3 +605,54 @@ fn loop_counter_effects_are_not_lost() {
             .any(|n| n.kind == "opaque" && n.text.as_ref().is_some_and(|s| s.starts_with("loop")))
     );
 }
+
+#[test]
+fn partial_register_writes_and_sign_extension() {
+    for (bytes, expected) in [
+        (
+            vec![0xb8, 0x78, 0x56, 0x34, 0x12, 0xb4, 0xff, 0xb0, 0x11, 0xc3],
+            0x1234ff11u64,
+        ),
+        (
+            vec![0xb8, 0x78, 0x56, 0x34, 0x12, 0x66, 0xb8, 0x11, 0x22, 0xc3],
+            0x12342211,
+        ),
+        (
+            vec![0xb8, 0, 0x80, 0, 0, 0x0f, 0xbe, 0xc4, 0xc3],
+            0xffffff80,
+        ),
+        (
+            vec![0xb8, 0, 0, 0, 0x80, 0x48, 0x63, 0xc0, 0xc3],
+            0xffffffff80000000,
+        ),
+    ] {
+        let (dir, _) = raw(&bytes, "x86-64");
+        let ir = cli(&dir.path().join("sample.bin"), "ir", &[]);
+        let end = ir["blocks"][0]["nodes"].as_array().unwrap().last().unwrap();
+        assert_eq!(end["kind"], "return");
+        assert_eq!(end["expr"]["args"], expected, "{bytes:x?}");
+    }
+}
+
+#[test]
+fn x86_setcc_compares_at_operand_width() {
+    for (left, right, cc, expected) in [
+        (0x80000000u32, 1u32, 0x9c, 1), // signed less across overflow
+        (0x80000000, 1, 0x92, 0),       // same operands, unsigned below
+        (0x80000000, 1, 0x90, 1),       // signed subtraction overflow
+        (7, 7, 0x94, 1),                // zero
+        (0, 1, 0x9a, 1),                // low byte 0xff has even parity
+        (3, 1, 0x9a, 0),
+    ] {
+        let mut bytes = vec![0x31, 0xc9, 0xb8]; // xor ecx,ecx; mov eax, imm
+        bytes.extend(left.to_le_bytes());
+        bytes.push(0x3d); // cmp eax, imm
+        bytes.extend(right.to_le_bytes());
+        bytes.extend([0x0f, cc, 0xc1, 0x0f, 0xb6, 0xc1, 0xc3]); // setcc cl; movzx eax,cl; ret
+        let (dir, _) = raw(&bytes, "x86-64");
+        let ir = cli(&dir.path().join("sample.bin"), "ir", &[]);
+        let ret = ir["blocks"][0]["nodes"].as_array().unwrap().last().unwrap();
+        assert_eq!(ret["expr"]["op"], "constant", "{bytes:x?}");
+        assert_eq!(ret["expr"]["args"], expected);
+    }
+}

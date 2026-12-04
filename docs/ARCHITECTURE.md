@@ -81,3 +81,9 @@ components.metadata.insert("section-count".into(), Box::new(SectionCount));
 | Storage | Set `components.storage` to a factory returning `ProjectStore`. Implement bounded cache reads, batch writes, settings and annotation operations |
 
 The extension boundary is a compiled Rust API. Source compatibility is tracked by crate version. The default executable ships the built-in command catalog. The integration suite demonstrates dispatching a custom backend and metadata parser.
+
+### Scalar and vector register semantics
+
+Writes to x86 low bytes, high bytes and 16-bit registers merge into their parent value. A 32-bit write in long mode clears the high half. Sign-extending moves and ARM signed loads carry the input width in the expression. Constant subtraction flags can resolve signed, unsigned, overflow and parity conditions at the original operand width.
+
+XMM and AArch64 SIMD registers have 128-bit backing values. Packed addition and subtraction wrap independently in each lane. The supported AArch64 arrangements come from decoder metadata. The legacy SSE scalar operations preserve upper destination lanes, and a legacy packed memory operand with an alignment requirement uses an explicit aligned read. Floating-point arithmetic produces an event with the control and status registers as inputs. The result bits and status update depend on that same event. The IR retains rounding and exception behavior symbolically. If a function defines the vector return register, the return expression exposes integer and vector register candidates. A recorded DWARF signature can identify the source return type.

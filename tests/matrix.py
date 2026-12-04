@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+import vector_matrix
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "tests/fixtures/portable.c"
 TARGETS = [
@@ -174,6 +176,7 @@ def main():
     vra = Path(args.vra).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        vector_matrix.verify(vra, args.cc, root)
         # Inspect a licensed third-party object from the decoder installed for this build.
         libdir = Path(run("pkg-config", "--variable=libdir", "capstone").decode().strip())
         archive = libdir / "libcapstone.a"

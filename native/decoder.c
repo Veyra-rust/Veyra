@@ -95,6 +95,18 @@ static void operands(rea_decoder *d, rea_instruction *o) {
       cs_arm64_op a = x->operands[j];
       p->access = a.access;
       p->modified = a.shift.type || a.ext || a.vas || a.vector_index >= 0;
+      if (!a.shift.type && !a.ext && a.vector_index < 0) {
+        switch (a.vas) {
+        case ARM64_VAS_16B: p->lanes = 16; p->lane_bits = 8; break;
+        case ARM64_VAS_8B: p->lanes = 8; p->lane_bits = 8; break;
+        case ARM64_VAS_8H: p->lanes = 8; p->lane_bits = 16; break;
+        case ARM64_VAS_4H: p->lanes = 4; p->lane_bits = 16; break;
+        case ARM64_VAS_4S: p->lanes = 4; p->lane_bits = 32; break;
+        case ARM64_VAS_2S: p->lanes = 2; p->lane_bits = 32; break;
+        case ARM64_VAS_2D: p->lanes = 2; p->lane_bits = 64; break;
+        default: break;
+        }
+      }
       o->writeback = x->writeback ? (x->post_index ? 2 : 1) : 0;
       o->modified |= x->writeback;
       if (a.type == ARM64_OP_REG) {

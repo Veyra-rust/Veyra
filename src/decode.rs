@@ -14,6 +14,8 @@ struct RawOperand {
     kind: u8,
     access: u8,
     modified: u8,
+    lanes: u8,
+    lane_bits: u8,
     reg: [c_char; 24],
     base: [c_char; 24],
     index: [c_char; 24],
@@ -80,6 +82,8 @@ pub struct Operand {
     pub width: u16,
     pub access: u8,
     pub modified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrangement: Option<[u8; 2]>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Instruction {
@@ -148,6 +152,7 @@ impl Decoder for Capstone {
                 width: p.width,
                 access: p.access,
                 modified: p.modified != 0,
+                arrangement: (p.lanes != 0).then_some([p.lanes, p.lane_bits]),
                 arg: match p.kind {
                     1 => Arg::Reg {
                         name: string(&p.reg),

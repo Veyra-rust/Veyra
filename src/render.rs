@@ -202,7 +202,7 @@ impl Writer<'_> {
                 continue;
             }
             match n.kind.as_str() {
-                "assign" | "phi" => {
+                "assign" | "phi" | "fp_eval" | "fp_status" => {
                     let after = if n.kind == "phi" {
                         format!("; /* predecessors {} */", n.incoming.join(", "))
                     } else {

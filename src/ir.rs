@@ -1,4 +1,5 @@
 //! Bit-vector expressions and effect-aware, register/memory SSA.
+mod vector;
 use crate::{
     Result,
     analysis::{Function, checkpoint},
@@ -183,31 +184,42 @@ impl Context<'_> {
             return Some((root, w));
         }
         if self.x86() {
-            for (wide, low) in [
-                ("rax", "eax"),
-                ("rbx", "ebx"),
-                ("rcx", "ecx"),
-                ("rdx", "edx"),
-                ("rsi", "esi"),
-                ("rdi", "edi"),
-                ("rsp", "esp"),
-                ("rbp", "ebp"),
+            for (wide, dword, word, byte, high) in [
+                ("rax", "eax", "ax", "al", Some("ah")),
+                ("rbx", "ebx", "bx", "bl", Some("bh")),
+                ("rcx", "ecx", "cx", "cl", Some("ch")),
+                ("rdx", "edx", "dx", "dl", Some("dh")),
+                ("rsi", "esi", "si", "sil", None),
+                ("rdi", "edi", "di", "dil", None),
+                ("rsp", "esp", "sp", "spl", None),
+                ("rbp", "ebp", "bp", "bpl", None),
             ] {
-                if name == wide && self.bits == 64 {
-                    return Some((wide.into(), 64));
-                }
-                if name == low {
-                    return Some((if self.bits == 64 { wide } else { low }.into(), 32));
-                }
+                let width = if name == wide && self.bits == 64 {
+                    64
+                } else if name == dword {
+                    32
+                } else if name == word {
+                    16
+                } else if high == Some(name)
+                    || (name == byte && (high.is_some() || self.bits == 64))
+                {
+                    8
+                } else {
+                    continue;
+                };
+                return Some((if self.bits == 64 { wide } else { dword }.into(), width));
             }
             if self.bits == 64 {
-                let n = name
-                    .strip_prefix('r')?
-                    .trim_end_matches('d')
-                    .parse::<u8>()
-                    .ok()?;
+                let rest = name.strip_prefix('r')?;
+                let (digits, width) = match rest.as_bytes().last()? {
+                    b'b' => (&rest[..rest.len() - 1], 8),
+                    b'w' => (&rest[..rest.len() - 1], 16),
+                    b'd' => (&rest[..rest.len() - 1], 32),
+                    _ => (rest, 64),
+                };
+                let n = digits.parse::<u8>().ok()?;
                 if (8..=15).contains(&n) {
-                    return Some((format!("r{n}"), if name.ends_with('d') { 32 } else { 64 }));
+                    return Some((format!("r{n}"), width));
                 }
             }
             return None;
@@ -236,9 +248,32 @@ impl Context<'_> {
         let (root, w) = self.alias(name)?;
         Some(if root == "xzr" {
             Expr::c(0, w)
+        } else if self.x86() && matches!(name, "ah" | "bh" | "ch" | "dh") {
+            Expr::op(
+                "lshr",
+                self.bits,
+                vec![Expr::reg(&root, self.bits), Expr::c(8, self.bits)],
+            )
+            .cast(w)
         } else {
             Expr::reg(&root, self.bits).cast(w)
         })
+    }
+    fn register_write(&self, root: &str, dst: &Operand, value: Expr) -> Expr {
+        if self.x86() && value.bits < 32 {
+            let high =
+                matches!(&dst.arg, Arg::Reg{name} if matches!(name.as_str(),"ah"|"bh"|"ch"|"dh"));
+            let shift = if high { 8 } else { 0 };
+            let keep = Expr::c(!(mask(value.bits) << shift), self.bits);
+            let preserved = Expr::op("and", self.bits, vec![Expr::reg(root, self.bits), keep]);
+            let mut insert = value.cast(self.bits);
+            if high {
+                insert = Expr::op("shl", self.bits, vec![insert, Expr::c(8, self.bits)]);
+            }
+            Expr::op("or", self.bits, vec![preserved, insert])
+        } else {
+            value.cast(self.bits)
+        }
     }
     fn addr(&self, a: &Arg, i: &Instruction) -> Option<Expr> {
         let Arg::Mem {
@@ -318,17 +353,19 @@ impl Lifter for ScalarLifter {
             bits: if arch.contains("64") { 64 } else { 32 },
             abi: *abi,
         };
-        scalar(i, &c).unwrap_or_else(|| {
-            let mut n = raw_node(
-                i,
-                0,
-                "opaque",
-                None,
-                Expr::unknown("unmodeled machine effects", 0),
-            );
-            n.text = Some(format!("{} {}", i.mnemonic, i.arguments));
-            vec![n]
-        })
+        vector::lift(i, &c)
+            .or_else(|| scalar(i, &c))
+            .unwrap_or_else(|| {
+                let mut n = raw_node(
+                    i,
+                    0,
+                    "opaque",
+                    None,
+                    Expr::unknown("unmodeled machine effects", 0),
+                );
+                n.text = Some(format!("{} {}", i.mnemonic, i.arguments));
+                vec![n]
+            })
     }
 }
 fn condition(i: &Instruction, c: &Context) -> Expr {
@@ -355,7 +392,12 @@ fn condition(i: &Instruction, c: &Context) -> Expr {
             return Expr::op(m, 1, vec![r, Expr::c(*value as u64, w)]);
         }
     }
-    let cc = match m.trim_start_matches("b.").trim_start_matches('j') {
+    let cc = match m
+        .trim_start_matches("b.")
+        .trim_start_matches('j')
+        .trim_start_matches("set")
+        .trim_start_matches("cmov")
+    {
         "eq" | "e" | "z" => "eq",
         "ne" | "nz" => "ne",
         "lt" | "l" => "slt",
@@ -368,6 +410,10 @@ fn condition(i: &Instruction, c: &Context) -> Expr {
         "ae" | "hs" | "cs" => "uge",
         "s" | "mi" => "negative",
         "ns" | "pl" => "nonnegative",
+        "o" | "vs" => "overflow",
+        "no" | "vc" => "no_overflow",
+        "p" | "pe" => "parity",
+        "np" | "po" => "no_parity",
         _ => return Expr::unknown(m, 1),
     };
     Expr::op(&format!("cc_{cc}"), 1, vec![Expr::reg("flags", 0)])
@@ -666,6 +712,36 @@ fn scalar(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
     let mut flags = None;
     let value = match m {
         "mov" | "movabs" | "movz" if ops.len() == 2 => read(1)?,
+        "movzx" | "movsx" | "movsxd" if c.x86() && ops.len() == 2 => {
+            let w = ops[1].width;
+            if !matches!(w, 8 | 16 | 32) || w > width {
+                return None;
+            }
+            let source = c.val(&ops[1], w, i)?;
+            if m == "movzx" || w == width {
+                source.cast(width)
+            } else {
+                Expr::op("sext", width, vec![source])
+            }
+        }
+        "ldrsb" | "ldrsh" | "ldrsw" | "ldursb" | "ldursh" | "ldursw"
+            if !c.x86() && ops.len() == 2 && matches!(ops[1].arg, Arg::Mem { .. }) =>
+        {
+            let w = if m.ends_with('b') {
+                8
+            } else if m.ends_with('h') {
+                16
+            } else {
+                32
+            };
+            Expr::op("sext", width, vec![c.val(&ops[1], w, i)?])
+        }
+        _ if c.x86() && m.starts_with("set") && ops.len() == 1 && width == 8 => {
+            condition(i, c).cast(8)
+        }
+        _ if c.x86() && m.starts_with("cmov") && ops.len() == 2 => {
+            Expr::op("select", width, vec![condition(i, c), read(1)?, read(0)?])
+        }
         "ldr" | "ldur" | "ldrb" | "ldrh" if ops.len() == 2 => {
             let w = match m {
                 "ldrb" => 8,
@@ -720,8 +796,8 @@ fn scalar(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
                 i,
                 out.len(),
                 "assign",
-                Some(name),
-                value.cast(c.bits),
+                Some(name.clone()),
+                c.register_write(&name, dst, value),
             ))
         }
     } else if matches!(dst.arg, Arg::Mem { .. }) {
@@ -835,6 +911,29 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
             address: b.address,
             nodes,
         })
+    }
+    let vector_result = if f.arch.starts_with("arm64") {
+        "v0"
+    } else {
+        "xmm0"
+    };
+    if blocks
+        .iter()
+        .flat_map(|b| &b.nodes)
+        .any(|n| n.dest.as_deref() == Some(vector_result))
+    {
+        for ret in blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.nodes)
+            .filter(|n| n.kind == "return")
+        {
+            ret.expr = Expr::op(
+                "abi_return_candidates",
+                0,
+                vec![ret.expr.clone(), Expr::reg(vector_result, 128)],
+            );
+            ret.text = Some("integer and vector result registers (inferred)".into());
+        }
     }
     registers.entry(abi.ret.into()).or_insert(bits);
     registers.entry("memory".into()).or_insert(0);
@@ -992,6 +1091,45 @@ pub trait Pass {
     fn run(&self, program: &mut Program);
 }
 pub struct Simplify;
+fn compare_flags(condition: &str, flags: &Expr) -> Option<bool> {
+    let Term::Apply(op, operands) = &flags.term else {
+        return None;
+    };
+    let [left, right] = operands.as_slice() else {
+        return None;
+    };
+    let (Term::Constant(a), Term::Constant(b)) = (&left.term, &right.term) else {
+        return None;
+    };
+    let width = left.bits;
+    if !(1..=64).contains(&width) || right.bits != width || op != "flags_sub" {
+        return None;
+    }
+    let sign = 1u64 << (width - 1);
+    let difference = a.wrapping_sub(*b) & mask(width);
+    let negative = difference & sign != 0;
+    let overflow = ((a ^ b) & (a ^ difference) & sign) != 0;
+    let parity = (difference as u8).count_ones().is_multiple_of(2);
+    Some(match condition {
+        "cc_eq" => a == b,
+        "cc_ne" => a != b,
+        "cc_ult" => a < b,
+        "cc_ule" => a <= b,
+        "cc_ugt" => a > b,
+        "cc_uge" => a >= b,
+        "cc_slt" => negative != overflow,
+        "cc_sle" => a == b || negative != overflow,
+        "cc_sgt" => a != b && negative == overflow,
+        "cc_sge" => negative == overflow,
+        "cc_negative" => negative,
+        "cc_nonnegative" => !negative,
+        "cc_overflow" => overflow,
+        "cc_no_overflow" => !overflow,
+        "cc_parity" => parity,
+        "cc_no_parity" => !parity,
+        _ => return None,
+    })
+}
 impl Pass for Simplify {
     fn run(&self, p: &mut Program) {
         let mut known = BTreeMap::<String, (Expr, Vec<u64>, Vec<String>)>::new();
@@ -1024,8 +1162,18 @@ impl Pass for Simplify {
             };
             let same = a.len() == 2 && a[0] == a[1];
             let simplified = match (op.as_str(), a.as_slice()) {
+                (cc, [flags]) if cc.starts_with("cc_") => {
+                    compare_flags(cc, flags).map(|v| Expr::c(u64::from(v), 1))
+                }
                 ("trunc" | "zext", [x]) if constant(x).is_some() => {
                     Some(Expr::c(constant(x).unwrap(), e.bits))
+                }
+                ("sext", [x]) if (1..=64).contains(&x.bits) => constant(x).map(|v| {
+                    let shift = 64 - x.bits;
+                    Expr::c((((v << shift) as i64) >> shift) as u64, e.bits)
+                }),
+                ("select", [cond, yes, no]) if !has_load(yes) && !has_load(no) => {
+                    constant(cond).map(|v| if v == 0 { no.clone() } else { yes.clone() })
                 }
                 ("trunc", [x]) => {
                     if let Term::Apply(op, y) = &x.term {
@@ -1047,6 +1195,8 @@ impl Pass for Simplify {
                             "add" => l.wrapping_add(r),
                             "sub" => l.wrapping_sub(r),
                             "mul" => l.wrapping_mul(r),
+                            "shl" => l.checked_shl(u32::try_from(r).ok()?).unwrap_or(0),
+                            "lshr" => l.checked_shr(u32::try_from(r).ok()?).unwrap_or(0),
                             "and" => l & r,
                             "or" => l | r,
                             "xor" => l ^ r,
@@ -1086,7 +1236,8 @@ impl Pass for Simplify {
                 n.sources.sort_unstable();
                 n.sources.dedup();
                 if let Some(d) = &n.dest
-                    && matches!(n.expr.term, Term::Constant(_) | Term::Value(_))
+                    && (matches!(n.expr.term, Term::Constant(_) | Term::Value(_))
+                        || matches!(&n.expr.term,Term::Apply(op,args) if op=="flags_sub" && args.iter().all(|a|matches!(a.term,Term::Constant(_)))))
                     && n.origins.len() < 128
                     && n.sources.len() < 128
                 {
@@ -1153,7 +1304,7 @@ impl Pass for DeadCode {
 pub(crate) fn has_load(e: &Expr) -> bool {
     let mut yes = false;
     e.walk(&mut |x| {
-        if matches!(&x.term,Term::Apply(n,_) if n=="load") {
+        if matches!(&x.term,Term::Apply(n,_) if matches!(n.as_str(),"load"|"load_aligned")) {
             yes = true
         }
     });

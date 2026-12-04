@@ -12,7 +12,7 @@ typedef struct {
   int64_t imm;
   int32_t scale;
   uint16_t width;
-  uint8_t kind, access, modified;
+  uint8_t kind, access, modified, lanes, lane_bits;
   char reg[24], base[24], index[24], segment[24];
 } rea_operand;
 typedef struct {
