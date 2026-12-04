@@ -88,7 +88,7 @@ impl<'a> Runtime<'a> {
         Some(json!({"address":a,"name":name}))
     }
     pub fn swift(&self, a: u64) -> Option<Value> {
-        if self.image.header.kind == "Relocatable" || a % 4 != 0 {
+        if self.image.header.kind == "Relocatable" || !a.is_multiple_of(4) {
             return None;
         }
         let flags = self.word(a)?;
