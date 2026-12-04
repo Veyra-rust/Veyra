@@ -227,7 +227,7 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                 e.index(o.budget, o.workers)?
                     .references
                     .into_iter()
-                    .filter(|l| l.reference.kind == "call")
+                    .filter(|l| matches!(l.reference.kind.as_str(), "call" | "tail_call_candidate"))
                     .collect()
             } else {
                 let to = match o.at.as_deref() {
@@ -284,7 +284,11 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                 }
                 match cmd {
                     "cfg" => {
-                        json!({"entry":a,"blocks":f.blocks.iter().map(|b|json!({"address":b.address,"end":b.instructions.last().unwrap().end(),"edges":b.edges})).collect::<Vec<_>>(),"graph":f.graph,"diagnostics":f.diagnostics})
+                        json!({"entry":a,"blocks":f.blocks.iter().map(|b| {
+                            let mut row = json!({"address":b.address,"end":b.instructions.last().unwrap().end(),"edges":b.edges});
+                            if let Some(table) = &b.jump_table { row["jump_table"] = json!(table); }
+                            row
+                        }).collect::<Vec<_>>(),"graph":f.graph,"diagnostics":f.diagnostics})
                     }
                     "disasm" => {
                         json!({"instructions":disassembly(e,f.blocks.iter().flat_map(|b|&b.instructions),o)?,"diagnostics":f.diagnostics,"mode":"recursive"})

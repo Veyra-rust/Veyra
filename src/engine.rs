@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-const GRAPH: &str = "cfg-4";
+const GRAPH: &str = "cfg-5";
 const IR: &str = "ir-4";
 const INDEX: &str = "index-3";
 #[derive(Clone, Debug, Serialize, Deserialize)]

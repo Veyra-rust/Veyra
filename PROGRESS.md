@@ -1,8 +1,8 @@
 # Veyra project status
 
-**4 December 2026 · v0.1.0 · public main at `dddb54e`**
+**5 December 2026 · v0.1.0 · roadmap implementation in progress**
 
-Veyra is installable from source. Its `vra` command can open a native binary, find a function, show its assembly and control flow, and trace a line of C-like pseudocode back to the instructions that produced it. This works end to end for the supported scalar instructions. The immediate release blocker is hosted CI. The largest remaining analysis gaps are indirect control flow, instruction coverage and type recovery. GitHub Releases had no published release at the time of this review. [Reviewed commit](https://github.com/speedyfriend433/Veyra/commit/dddb54e31bfc85175c2b3128292787521dcf70c5) · [Releases](https://github.com/speedyfriend433/Veyra/releases)
+Veyra is installable from source. Its `vra` command can open a native binary, find a function, show its assembly and control flow, and trace a line of C-like pseudocode back to the instructions that produced it. This works end to end for the supported scalar instructions. The first hosted release baseline passed on Ubuntu 24.04 and macOS 15. Work now focuses on control-flow recovery, lifting, debug information and distribution. [Verified CI baseline](https://github.com/speedyfriend433/Veyra/actions/runs/47447144127) · [Releases](https://github.com/speedyfriend433/Veyra/releases)
 
 ## What works today
 
@@ -24,7 +24,7 @@ The repository includes installation instructions, CLI examples, architecture do
 | Local build on Apple M4 macOS | Formatting, Clippy with warnings treated as errors, all 27 Rust tests (4 unit and 23 integration/regression), and the optimized build passed. The ARM64 sample decompiled `add_three` to a 32-bit addition with an inferred return register. |
 | Compiler fixtures | The local matrix passed with both linkers required. It built 16 objects across 8 target triples at `-O0` and `-O2`. Its 96 value comparisons checked six inputs to the same unsigned `add_three` function in each object. Additional checks covered Thumb, universal slice selection, linked ELF source lines, PE exports, Apple runtime metadata and authenticated fixups. [Matrix](tests/matrix.py) |
 | Projects and deterministic output | Regression tests exercised migration, concurrent project opens, annotation persistence, malformed inputs and range boundaries. One-worker and four-worker indexing produced identical results on the worker-count regression fixture. [Regression suite](tests/pipeline.rs) |
-| Hosted CI | Ubuntu 24.04 built Capstone and passed formatting. Clippy stopped on `manual_is_multiple_of` in the Swift descriptor alignment check in `src/runtime.rs`. The test and release-build steps were skipped. The macOS 15 job was cancelled during setup. [Ubuntu job](https://github.com/speedyfriend433/Veyra/actions/runs/47324759233/job/145012941644) · [macOS job](https://github.com/speedyfriend433/Veyra/actions/runs/47324759233/job/145012941944) |
+| Hosted CI | Both runners passed formatting, Clippy, the Rust tests, release compilation, the compiler matrix and benchmark compilation on `d0a6fde`. [Hosted jobs](https://github.com/speedyfriend433/Veyra/actions/runs/47447144127) |
 | Recorded performance | On the Apple M4, the synthetic scalar stream measured 2.72 million decoded instructions/s. On the 512-function CLI fixture, median project indexing took 25.54 ms cold and 7.79 ms warm. The benchmark suite also records worker scaling, peak RSS and symbol-listing comparisons. These figures describe those fixtures and that host. [Measurements and reproduction](docs/PERFORMANCE.md) |
 
 Earlier validation also exercised the Rust 1.88 minimum, matched a dSYM to source locations and inspected the installed Capstone archive. The compiler fixtures led to a fix for ARM32 multi-register returns. Cold-project profiling led to batched SQLite writes.
@@ -32,12 +32,14 @@ Earlier validation also exercised the Rust 1.88 minimum, matched a dSYM to sourc
 ## What remains incomplete
 
 - **Instruction semantics.** The decoder recognizes more instructions than the lifter can translate. SIMD, floating point, system instructions, complex addressing and portions of ARM predication can appear in pseudocode as `opaque` with their assembly preserved.
-- **Function boundaries and control flow.** Stripped code with tail calls, shared tails or discontiguous functions can yield partial boundaries. General jump tables, exception edges, mixed ARM/Thumb transitions and irreducible control flow need further recovery.
+- **Function boundaries and control flow.** Stripped code with tail calls, shared tails or discontiguous functions can yield partial boundaries. Guarded x86 absolute and x86-64 position-independent jump tables in linked read-only data produce candidate edges. Direct jumps to independently known function entries are marked as tail-call candidates. Other indirect jumps, exception edges, mixed ARM/Thumb transitions and irreducible control flow need further recovery.
 - **Types and debug information.** Stack slots and argument registers carry width and pointer-use evidence. Original aggregate types, variadic prototypes and precise signatures are still open. Linked DWARF line lookup and CodeView identity work. Full PDB types and lines, split or compressed DWARF, deeper Objective-C/Swift metadata and dyld shared caches remain open.
 - **Robustness and scale.** Some truncated sections retain a readable prefix. Missing structural tables can prevent loading, and a mapped file must remain stable during analysis. Large-corpus validation is still needed. Some queries collect all result rows in memory, and warm project opens still hash the input.
 - **Distribution and extensions.** Source installation uses native Capstone and SQLite dependencies. Native Windows host packaging, prebuilt release artifacts and a stable runtime plugin ABI remain open. The current extension interface is compiled Rust.
 
-## Proposed roadmap
+## Roadmap
+
+The stripped x86-64 compiler fixture checks the destination of each of six switch cases and the default, using symbol addresses from a matching unstripped build. It exercises absolute and relative tables and corrupts a table entry to check that ambiguity stays visible.
 
 | Order | Work | How to verify it |
 | --- | --- | --- |

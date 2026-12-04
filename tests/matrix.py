@@ -88,6 +88,44 @@ def verify_leaf(vra, path, arch, fmt, opt):
         assert result == (x + 3) & 0xffffffff, (arch, fmt, opt, x, result)
 
 
+def verify_stripped_dispatch(vra, cc, linker, root):
+    obj, named, stripped = (root / name for name in ("dispatch.o", "named", "stripped"))
+    for mode in ("-fPIC", "-fno-pic"):
+        run(cc, "-target", TARGETS[0][0], "-O2", mode, "-fvisibility=hidden",
+            "-fasynchronous-unwind-tables", "-c", ROOT / "tests/fixtures/dispatch.c", "-o", obj)
+        run(linker, "-e", "dispatch", "-o", named, obj)
+        run(linker, "-s", "-e", "dispatch", "-o", stripped, obj)
+        symbols = {s["name"]: s["address"] for s in inspect(vra, "symbols", named)}
+        assert not inspect(vra, "symbols", stripped)
+        cfg = inspect(vra, "cfg", stripped)
+        blocks = {b["address"]: b for b in cfg["blocks"]}
+        assert cfg["entry"] == symbols["dispatch"]
+        dispatch, = [b for b in blocks.values() if "jump_table" in b]
+        table = dispatch["jump_table"]
+        assert len(table["targets"]) == 6, (mode, cfg)
+        for case, target in enumerate(table["targets"]):
+            edge, = blocks[target]["edges"]
+            assert (edge["kind"], edge["target"]) == ("tail_call_candidate", symbols[f"leaf{case}"])
+        default, = [e for e in blocks[cfg["entry"]]["edges"] if e["kind"] == "taken"]
+        assert blocks[default["target"]]["edges"][0]["target"] == symbols["leaf6"]
+        calls = inspect(vra, "callgraph", stripped)
+        assert {e["to"] for e in calls if e["kind"] == "tail_call_candidate"} == {
+            symbols[f"leaf{i}"] for i in range(7)}
+        pseudo = inspect(vra, "decompile", stripped)
+        assert any("case 5:" in line["text"] for line in pseudo["lines"])
+        table_map, = inspect(vra, "map", stripped, "--at", str(table["address"]))
+        # Damage one offset/pointer. A partial list would silently omit a real case.
+        damaged = bytearray(stripped.read_bytes())
+        width = 4 if mode == "-fPIC" else 8
+        offset = table_map["file_offset"]
+        damaged[offset:offset + width] = (1 << (width * 8 - 2)).to_bytes(width, "little")
+        stripped.write_bytes(damaged)
+        uncertain = inspect(vra, "cfg", stripped)
+        assert all("jump_table" not in b for b in uncertain["blocks"])
+        assert any(e["target"] is None for b in uncertain["blocks"] for e in b["edges"])
+    print("stripped switches, tail transfers and damaged tables passed")
+
+
 def main():
     opts = argparse.ArgumentParser()
     opts.add_argument("--vra", default=str(ROOT / "target/debug/vra"))
@@ -173,6 +211,7 @@ def main():
                 continue
             out = root / tool
             if tool == "ld.lld":
+                verify_stripped_dispatch(vra, args.cc, linker, root)
                 run(linker, "-e", "entry", "-o", out, objects[TARGETS[0][0]])
                 lines = inspect(vra, "disasm", out, "--function", "add_three", "--source")
                 assert any((i.get("source") or {}).get("line") for i in lines["instructions"])

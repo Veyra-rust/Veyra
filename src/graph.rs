@@ -169,6 +169,7 @@ mod tests {
         Block {
             address,
             instructions: vec![],
+            jump_table: None,
             edges: targets
                 .iter()
                 .map(|&a| Edge {

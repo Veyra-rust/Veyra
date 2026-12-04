@@ -53,6 +53,8 @@ fn target(e: &Edge) -> String {
         |a| {
             if e.local {
                 format!("goto L_{a:x}")
+            } else if e.kind == "tail_call_candidate" {
+                format!("transfer_to(0x{a:x}) /* inferred tail call */")
             } else {
                 format!("transfer_to(0x{a:x})")
             }
@@ -560,6 +562,33 @@ impl Renderer for CLike {
             }
             let control = nodes.iter().find(|n| n.kind == "branch");
             let edges = &b.edges;
+            if let Some(table) = &f.blocks[i].jump_table
+                && !table.guard_bypassed
+            {
+                w.body(nodes, 1);
+                let origin = nodes
+                    .iter()
+                    .filter(|n| n.kind == "jump")
+                    .collect::<Vec<_>>();
+                w.line(
+                    1,
+                    format!(
+                        "switch (register_at({:#x}, \"{}\")) {{ /* inferred jump table */",
+                        table.selector_address, table.selector
+                    ),
+                    &origin,
+                );
+                let destinations: BTreeMap<_, _> =
+                    edges.iter().filter_map(|e| Some((e.target?, e))).collect();
+                for (case, address) in table.targets.iter().enumerate() {
+                    if let Some(edge) = destinations.get(address) {
+                        w.line(2, format!("case {case}: {};", target(edge)), &origin);
+                    }
+                }
+                w.line(2, "default: unresolved_branch();".into(), &origin);
+                w.line(1, "}".into(), &origin);
+                continue;
+            }
             if let Some(n) = control
                 && edges.len() == 2
             {

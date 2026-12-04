@@ -28,6 +28,8 @@ pub struct Block {
     pub address: u64,
     pub instructions: Vec<Instruction>,
     pub edges: Vec<Edge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_table: Option<crate::jump_table::JumpTable>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reference {
@@ -84,10 +86,20 @@ pub fn traverse(
         .unwrap_or(next)
         .min(next);
     let local = |a: u64| entry <= a && a < end;
+    // An unconditional transfer to an independently known function entry is
+    // evidence of a tail call. Shared tails can have the same encoding.
+    let tail_candidate = |i: &Instruction| {
+        i.flow == Flow::Jump
+            && i.target.is_some_and(|t| {
+                !local(t) && image.starts.contains_key(&t) && image.code(t).is_some()
+            })
+    };
     let mut pending = VecDeque::from([entry]);
     let mut leaders = BTreeSet::from([entry]);
     let mut code: BTreeMap<u64, Instruction> = BTreeMap::new();
     let mut refs = vec![];
+    let mut tables = BTreeMap::new();
+    let mut table_budget = limit;
     let mut diagnostics = BTreeSet::new();
     'walk: while let Some(mut pc) = pending.pop_front() {
         loop {
@@ -124,7 +136,29 @@ pub fn traverse(
                 break;
             }
             if matches!(i.flow, Flow::Jump | Flow::Conditional) && i.target.is_none() {
-                diagnostics.insert(format!("unresolved branch at {pc:#x}"));
+                if let Some(table) =
+                    crate::jump_table::recover(image, &code, &i, entry..end, table_budget)
+                {
+                    table_budget -= table.targets.len();
+                    for target in table.targets.iter().copied().collect::<BTreeSet<_>>() {
+                        if leaders.insert(target) {
+                            pending.push_back(target);
+                        }
+                        refs.push(Reference {
+                            from: pc,
+                            to: Some(target),
+                            kind: "jump_table_candidate".into(),
+                            symbol: None,
+                        });
+                    }
+                    diagnostics.insert(format!(
+                        "inferred jump table at {:#x} for {pc:#x}; additional targets unresolved",
+                        table.address
+                    ));
+                    tables.insert(pc, table);
+                } else {
+                    diagnostics.insert(format!("unresolved branch at {pc:#x}"));
+                }
             }
             if matches!(i.flow, Flow::Jump | Flow::Call | Flow::Conditional) {
                 refs.push(Reference {
@@ -132,6 +166,8 @@ pub fn traverse(
                     to: i.target,
                     kind: if i.flow == Flow::Call {
                         "call"
+                    } else if tail_candidate(&i) {
+                        "tail_call_candidate"
                     } else {
                         "branch"
                     }
@@ -205,6 +241,22 @@ pub fn traverse(
         return Err(format!("no decodable instruction at {entry:#x}").into());
     }
     let addresses = code.keys().copied().collect::<BTreeSet<_>>();
+    if !tables.is_empty() {
+        let entries: BTreeSet<_> = code
+            .values()
+            .filter_map(|i| i.target)
+            .chain(tables.values().flat_map(|t| t.targets.iter().copied()))
+            .collect();
+        for (site, table) in &mut tables {
+            table.guard_bypassed = entries
+                .range((
+                    std::ops::Bound::Excluded(table.selector_address),
+                    std::ops::Bound::Included(*site),
+                ))
+                .next()
+                .is_some();
+        }
+    }
     let mut blocks: Vec<Block> = vec![];
     for (a, i) in code {
         let new = leaders.contains(&a)
@@ -217,19 +269,36 @@ pub fn traverse(
                 address: a,
                 instructions: vec![],
                 edges: vec![],
+                jump_table: None,
             });
         }
         blocks.last_mut().unwrap().instructions.push(i);
     }
     for b in &mut blocks {
-        b.edges = successors(b.instructions.last().unwrap())
+        let last = b.instructions.last().unwrap();
+        b.edges = successors(last)
             .into_iter()
             .map(|(kind, target)| Edge {
-                kind: kind.into(),
+                kind: if tail_candidate(last) {
+                    "tail_call_candidate"
+                } else {
+                    kind
+                }
+                .into(),
                 target,
                 local: target.is_some_and(|a| addresses.contains(&a)),
             })
             .collect();
+        if let Some(table) = tables.remove(&last.address) {
+            for target in table.targets.iter().copied().collect::<BTreeSet<_>>() {
+                b.edges.push(Edge {
+                    kind: "jump_table_candidate".into(),
+                    target: Some(target),
+                    local: addresses.contains(&target),
+                });
+            }
+            b.jump_table = Some(table);
+        }
     }
     refs.sort_by_key(|x| (x.from, x.to));
     let graph = graph::properties(&blocks)?;
