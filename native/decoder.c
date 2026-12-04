@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "bridge.h"
 #include <capstone.h>
+#if CS_API_MAJOR != 5
+#error "Veyra requires Capstone 5"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

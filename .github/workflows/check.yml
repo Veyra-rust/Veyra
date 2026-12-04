@@ -7,11 +7,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Prepare platform tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Prepare Unix platform tools
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then
@@ -21,27 +25,58 @@ jobs:
             brew install lld
             echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
           fi
-          rustup toolchain install stable --component clippy,rustfmt --profile minimal
-          rustup override set stable
-      - name: Build pinned Capstone 5
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          curl --fail --location --retry 3 https://codeload.github.com/capstone-engine/capstone/tar.gz/refs/tags/5.0.9 -o capstone.tar.gz
-          echo '0619da31af08152600af95c481527ef6d756c0a8404fca7544a4fdf6dfc2c0f9  capstone.tar.gz' | shasum -a 256 -c -
-          tar -xzf capstone.tar.gz
-          cmake -S capstone-5.0.9 -B capstone-build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/capstone" -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_ARM_SUPPORT=ON \
-            -DCAPSTONE_ARM64_SUPPORT=ON -DCAPSTONE_X86_SUPPORT=ON \
-            -DBUILD_SHARED_LIBS=OFF -DCAPSTONE_BUILD_TESTS=OFF -DCAPSTONE_BUILD_CSTOOL=OFF \
-            -DCAPSTONE_BUILD_MACOS_THIN=ON
-          cmake --build capstone-build --parallel 4
-          cmake --install capstone-build
-          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/capstone/lib/pkgconfig" >> "$GITHUB_ENV"
+      - run: rustup toolchain install stable --component clippy,rustfmt --profile minimal
+      - run: rustup override set stable
+      - run: python ci/capstone.py
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - run: python3 tests/matrix.py --vra target/release/vra --require-linked
+      - if: runner.os != 'Windows'
+        run: python tests/matrix.py --vra target/release/vra --require-linked
       - run: cargo bench --locked --bench stages --no-run
+      - run: python tests/external_component.py
+      - run: python ci/package.py --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vra-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+  install:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: vra-${{ matrix.os }}
+          path: dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python tests/package_smoke.py dist
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: install
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vra-*
+          path: dist
+          merge-multiple: true
+      - name: Publish verified archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$RELEASE_TAG" = "v$version"
+          gh release create "$RELEASE_TAG" dist/* --verify-tag --title "Veyra $version" --generate-notes

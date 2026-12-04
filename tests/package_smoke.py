@@ -1,0 +1,37 @@
+"""Check a downloaded binary archive from an empty working directory."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+folder = Path(sys.argv[1]).resolve()
+checksum, = folder.glob("*.sha256")
+digest, name = checksum.read_text().strip().split()
+archive = folder / name
+assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+source = Path(__file__).resolve().parent / "fixtures/sample.c"
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    shutil.unpack_archive(archive, root)
+    exe, = root.glob("*/vra.exe" if os.name == "nt" else "*/vra")
+    version = subprocess.check_output([exe, "--version"], cwd=root, text=True).strip()
+    assert name.startswith("vra-" + version.split()[1] + "-")
+    sample = root / ("sample.exe" if os.name == "nt" else "sample")
+    subprocess.run(["clang", "-O1", str(source), "-o", str(sample)], cwd=root, check=True)
+    info = json.loads(subprocess.check_output([exe, "info", sample, "--json"], cwd=root))
+    assert info["header"]["entry"] is not None
+    code = root / "sum.bin"
+    code.write_bytes(bytes.fromhex("b8 04 00 00 00 83 c0 03 c3"))
+    base = [exe, "--raw", "--arch", "x86-64", "--base", "0x1000", "--json"]
+    decoded = json.loads(subprocess.check_output(base + ["disasm", code, "--stop-address", "0x1009"], cwd=root))
+    assert [i["mnemonic"] for i in decoded["instructions"]] == ["mov", "add", "ret"]
+    pseudo = json.loads(subprocess.check_output(base + ["decompile", code], cwd=root))
+    assert any("return 7;" in line["text"] for line in pseudo["lines"])
+    if os.name != "nt":
+        asm = json.loads(subprocess.check_output([exe, "disasm", sample, "--function", "add_three", "--json"], cwd=root))
+        assert asm["instructions"][-1]["flow"] == "return"
+    print(version, info["header"]["format"], "archive smoke test passed")

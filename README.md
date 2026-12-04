@@ -4,7 +4,7 @@ Veyra is a Rust library and a terminal application named `vra` for static binary
 
 ## Install
 
-Use a Unix host with Rust 1.88 or newer, Cargo, a C compiler, pkg-config, Capstone 5 development headers and SQLite 3 development headers. The Capstone build needs its x86, ARM and ARM64 backends. Check the library selected by pkg-config before building.
+For a source installation on Unix, use Rust 1.88 or newer, Cargo, a C compiler, pkg-config, Capstone 5 development headers and SQLite 3 development headers. The Capstone build needs its x86, ARM and ARM64 backends. Check the library selected by pkg-config before building.
 
 ```sh
 pkg-config --modversion capstone sqlite3
@@ -13,6 +13,10 @@ vra --version
 ```
 
 Cargo installs the executable into its configured binary directory, normally `~/.cargo/bin`. For a local build, run `cargo build --release --locked` and use `./target/release/vra`. On macOS, Homebrew supplies the native packages. On Linux, distributions with Capstone 4 or 6 can build the pinned 5.0.9 release using the commands in CI. [Pinned dependency build](.github/workflows/check.yml)
+
+Release archives contain the native executable, documentation, license notices and a separate SHA-256 checksum. Extract the archive for your operating system and architecture, place `vra` or `vra.exe` on PATH, and run `vra --version`. [GitHub releases](https://github.com/speedyfriend433/Veyra/releases)
+
+For a Windows x64 source build, use the MSVC Rust toolchain and Visual Studio C++ Build Tools. Set `VEYRA_CAPSTONE_ROOT` to a Capstone 5 static installation containing `include/capstone/capstone.h` and `lib/capstone.lib`, then run `cargo install --locked --path .`. The Windows build bundles SQLite. CI builds Capstone from its pinned, checksum-verified source on all three hosts.
 
 ## First session
 

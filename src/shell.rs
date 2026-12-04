@@ -74,6 +74,13 @@ impl Highlighter for Help {
 fn state_dir() -> Result<PathBuf> {
     let path = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
+        .or_else(|| {
+            if cfg!(windows) {
+                std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+            } else {
+                None
+            }
+        })
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
         .ok_or("set XDG_STATE_HOME or HOME")?
         .join("veyra");
