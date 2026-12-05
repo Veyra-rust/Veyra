@@ -73,3 +73,62 @@ The non-null path reaches the `brk` when the tested bit is set. Otherwise execut
 - In JSON, each line lists its contributing instructions and IR IDs. `omitted_frame` lists individual bookkeeping nodes with their instruction address and reason. This distinction matters for an `ldp` whose frame-pointer lane is omitted while its link-register lane contributes to authentication. `folded_argument_copies` records the slot offset, width, store, load and consuming call. Reverse indexes use one-based line numbers.
 
 The regression suite compares the ordered calls, stores, authentication checks, traps and transfers on each fixture path against the decoded CFG. Compiled C fixtures exercise both ARM64 variants at `-O0` and `-O2`. CoreVideo is an optional local regression. [Path and trace checks](../tests/frame_matrix.py) · [Assembly fixtures](../tests/fixtures/frame_paths.s)
+
+## Byte offsets and named fields
+
+The field fixture defines an eight-byte `Pixel` with a one-byte tag, three bytes of padding and a four-byte `width` at offset 4. Its getter takes `PixelView`, a typedef for a pointer to const `Pixel`. The setter takes a writable `Pixel *`.
+
+At `97c607f`, the matching dSYM produced the following two access lines in the ARM64 `-O2` getter and setter.
+
+```c
+u64 x0_i2e8_0 = (u64)*(u32*)((p + 4));
+*(u32*)((p + 4)) = w;
+```
+
+In C, adding 4 to this pointer advances by 32 bytes. The instructions use a four-byte displacement. The same binary and dSYM now produce these lines.
+
+```c
+u64 x0_i2e8_0 = (u64)p->width;
+p->width = w;
+```
+
+Executing both versions of the printed code on the same buffer gave these results. The setter was passed `0x91abcd4e`. Offsets are relative to `p`.
+
+| Renderer | Getter result | Bytes changed by the setter |
+| --- | --- | --- |
+| `97c607f` | `0xefbeadde` | 32–35 |
+| Current | `0x78563412` | 4–7 |
+
+The separate `p[1].width` getter reads byte 12. Its element index follows from the recorded eight-byte stride and four-byte member offset. This spelling describes the effective address. Array length is unknown. For a negative displacement the output can read `*(const u32*)((const u8 *)(p) - 4)`. Partial volatile accesses retain their access width and `volatile` qualification. Padding and overlapping union members use a byte address. Without usable type records, the renderer reports the observed width and displacement.
+
+Field recovery follows DWARF typedefs and qualifiers and matches an entire integer or pointer member. Stack reloads can recover the parameter identity through a reaching memory SSA definition. An unknown intervening store, overlapping write or call breaks that proof. Dynamic member locations, bit-field layouts and unsupported member types can require byte addressing. Each displayed access still links back to its machine instruction in `decompile --json`.
+
+### CoreVideo offsets
+
+The local `_CVPixelBufferGetWidth` image has no supplied dSYM. Before the change, its non-null path included these lines.
+
+```c
+u64 x0_i1b178d090_0 = *(u64*)((result_i1b178d088_0 + 120));
+u64 x16_i1b178d0a8_0 = (x16_i1b178d0a0_0 + 272);
+```
+
+The current output makes both byte displacements explicit.
+
+```c
+u64 x0_i1b178d090_0 = *(u64*)((u8 *)(result_i1b178d088_0) + 0x78);
+/* intervening pointer load and authentication */
+u64 x16_i1b178d0a8_0 = (uintptr_t)((u8 *)(x16_i1b178d0a0_0) + 0x110);
+u64 x1_i1b178d0ac_0 = *(u64*)(x16_i1b178d0a8_0);
+```
+
+The `0x78` read maps to `ldr` at `0x1b178d090`. The `0x110` address maps to both `mov` at `0x1b178d0a4` and `add` at `0x1b178d0a8`. The subsequent target load and authenticated indirect branch retain their own instruction mappings. Both pointee layouts remain unknown.
+
+### Reproduce on macOS
+
+```sh
+cargo build --release --locked
+python3 tests/field_matrix.py --vra target/release/vra --cc /usr/bin/clang
+python3 tests/macho_matrix.py --vra target/release/vra --cc /usr/bin/clang --corevideo /Volumes/owc/REA/CoreVideo
+```
+
+The field matrix compiles ARM64 and ARM64e dylibs at `-O0` and `-O2` and retains the objects for `dsymutil`. It compiles and executes the rendered expressions on the host with and without the dSYM in both decompiler views. The harness supplies machine-width types and stack storage, and checks complete buffers after writes. [C fixture](../tests/fixtures/fields.c) · [Executable renderer tests](../tests/field_matrix.py)

@@ -1,3 +1,4 @@
+mod address;
 mod frame_view;
 use crate::{
     analysis::{Edge, Function},
@@ -59,6 +60,13 @@ fn ty(bits: u16) -> String {
         n => format!("u{n}"),
     }
 }
+fn stack_name(offset: i64, bits: u16) -> String {
+    format!(
+        "stack_{}{}_{bits}",
+        if offset < 0 { "m" } else { "p" },
+        offset.unsigned_abs()
+    )
+}
 fn ident(name: &str) -> String {
     let mut s = name
         .chars()
@@ -97,6 +105,7 @@ fn target(e: &Edge) -> String {
 }
 struct Writer<'a> {
     compact_return: bool,
+    addresses: address::Addresses<'a>,
     lines: Vec<Line>,
     defs: BTreeMap<&'a str, &'a Node>,
     inline: BTreeSet<&'a str>,
@@ -207,6 +216,61 @@ impl<'nodes> Writer<'nodes> {
                 {
                     return name.clone();
                 }
+                if self.addresses.enabled
+                    && op == "trunc"
+                    && let [arg] = args.as_slice()
+                    && let Term::Value(v) = &arg.term
+                    && let Some(name) = self.scalar_reload(v, e.bits, from)
+                {
+                    return name;
+                }
+                if self.addresses.enabled && matches!(op.as_str(), "load" | "store") {
+                    let write = op == "store";
+                    let bits = if write { args[2].bits } else { e.bits };
+                    let slot = from
+                        .first()
+                        .and_then(|n| self.slots.get(&(n.id.clone(), write)))
+                        .filter(|name| {
+                            self.addresses
+                                .stack_offset(&args[1])
+                                .is_some_and(|off| **name == stack_name(off, bits))
+                        });
+                    let value = write.then(|| self.expr(&args[2], from));
+                    return match slot {
+                        Some(slot) => {
+                            value.map_or_else(|| slot.to_owned(), |v| format!("{slot} = {v}"))
+                        }
+                        None => self.memory_access(&args[1], bits, value.as_deref(), from),
+                    };
+                }
+                if self.addresses.enabled
+                    && matches!(op.as_str(), "add" | "sub")
+                    && args.len() == 2
+                    && self.addresses.is_pointer(&args[1])
+                {
+                    return format!(
+                        "((uintptr_t)({}) {} (uintptr_t)({}))",
+                        self.expr(&args[0], from),
+                        if op == "add" { '+' } else { '-' },
+                        self.expr(&args[1], from)
+                    );
+                }
+                if self.addresses.enabled
+                    && matches!(op.as_str(), "add" | "sub")
+                    && args.len() == 2
+                    && (self.addresses.is_pointer(&args[0])
+                        || from.last().is_some_and(|n| {
+                            std::ptr::eq(&n.expr, e)
+                                && n.dest
+                                    .as_deref()
+                                    .is_some_and(|d| self.addresses.bases.contains(d))
+                        }))
+                {
+                    return format!(
+                        "(uintptr_t)({})",
+                        self.byte_sum(op, &args[0], &args[1], "", from)
+                    );
+                }
                 let a = args.iter().map(|x| self.expr(x, from)).collect::<Vec<_>>();
                 let bin = match op.as_str() {
                     "add" => "+",
@@ -229,6 +293,9 @@ impl<'nodes> Writer<'nodes> {
                     }
                     ("when", [cond, executed, skipped]) => {
                         format!("({cond} ? {executed} : {skipped})")
+                    }
+                    ("sext", [v]) if self.addresses.enabled => {
+                        format!("(i{})(i{})({v})", e.bits, args[0].bits)
                     }
                     ("trunc" | "zext", [v]) => format!("({}){v}", ty(e.bits)),
                     ("load", [_, ptr]) => from
@@ -727,12 +794,7 @@ impl CLike {
                     && let Some([slot]) = by_pc.get(&(*pc, write)).map(Vec::as_slice)
                     && w == slot.bits
                 {
-                    let name = format!(
-                        "stack_{}{}_{}",
-                        if slot.offset < 0 { "m" } else { "p" },
-                        slot.offset.unsigned_abs(),
-                        w
-                    );
+                    let name = stack_name(slot.offset, w);
                     slots.insert((n.id.clone(), write), name.clone());
                     declarations.insert(name, (w, slot.offset));
                 }
@@ -792,6 +854,7 @@ impl CLike {
             ("unknown", args.join(", "), p.convention.as_str())
         };
         let mut w = Writer {
+            addresses: address::Addresses::new(p),
             compact_return: early && p.blocks.len() == 1,
             lines: vec![],
             defs,

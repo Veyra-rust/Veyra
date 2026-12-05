@@ -43,6 +43,8 @@ The companion must carry a matching Mach-O UUID or ELF build ID. Source lookup u
 
 ### Follow an ARM64 Mach-O call
 
+With a matching dSYM, ARM64 and ARM64e Mach-O loads and stores can use named fields such as `p->width`. The member offset, width and storage type must match the access unambiguously. Byte-address casts preserve machine displacements for padding, partial fields and unknown layouts. An exact stride can also produce `p[1].width`. [Examples with executed address checks](MACHO-PSEUDOCODE.md#byte-offsets-and-named-fields)
+
 Default ARM64 and ARM64e Mach-O pseudocode folds verified frame records and renders eligible terminal arms as early returns. Use `decompile --unoptimized` for detailed output. In JSON, `omitted_frame` explains omitted bookkeeping by instruction and SSA node. `folded_argument_copies` describes input values passed through private stack slots. Both fields are optional. [Before-and-after examples](MACHO-PSEUDOCODE.md)
 
 Use the same `--function` and `--debug-file` arguments with `signature`, `ir` and `decompile`. For a direct ARM64 or ARM64e call, a unique DWARF declaration at the target entry supplies integer and pointer parameter names, widths and return type. Without one, Veyra looks for callee reads of incoming argument registers, including forwarding to a known callee. Inferred signatures can omit unobserved trailing parameters. A gap before an observed parameter has an explicit unknown operand at that position.

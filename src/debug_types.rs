@@ -1,4 +1,5 @@
 //! Source types and declarations recorded by linked DWARF compilation units.
+mod layout;
 use crate::{Result, dwarf, image::Image};
 use gimli::{AttributeValue, DebuggingInformationEntry, UnitRef, constants::*};
 use serde::Serialize;
@@ -191,6 +192,8 @@ impl Index {
             (DW_AT_data_member_location, "member_offset"),
             (DW_AT_data_bit_offset, "data_bit_offset"),
             (DW_AT_bit_size, "bit_size"),
+            (DW_AT_byte_stride, "byte_stride"),
+            (DW_AT_bit_stride, "bit_stride"),
             (DW_AT_bit_offset, "bit_offset"),
             (DW_AT_count, "count"),
             (DW_AT_upper_bound, "upper_bound"),
@@ -316,6 +319,7 @@ impl Index {
                         name,
                         bits: 64,
                         pointer: true,
+                        pointer_die: (r.kind == "pointer_type").then_some(r.offset),
                     });
                 }
                 "base_type"
@@ -336,6 +340,7 @@ impl Index {
                         name,
                         bits: (8 * bytes) as u16,
                         pointer: false,
+                        pointer_die: None,
                     });
                 }
                 "typedef" | "const_type" | "restrict_type" | "volatile_type"
@@ -359,6 +364,7 @@ impl Index {
                 name: "void".into(),
                 bits: 0,
                 pointer: false,
+                pointer_die: None,
             },
             None => return None,
         };
@@ -375,6 +381,7 @@ impl Index {
                 register: abi.args[position].to_string(),
                 bits: ty.bits,
                 pointer: ty.pointer,
+                pointer_die: ty.pointer_die,
                 name: chain.iter().find_map(|r| r.name.clone()),
                 type_name: Some(ty.name),
             });

@@ -96,6 +96,8 @@ pub struct IrBlock {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Program {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_layouts: Option<BTreeMap<usize, crate::calls::PointerLayout>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<crate::calls::Prototype>,
     pub entry: u64,
     pub convention: String,
@@ -1171,6 +1173,7 @@ pub(crate) fn lift_with_calls(
     let frame = crate::frame::recover(&blocks, &f.arch);
     let signature = crate::types::signature_with_frame(&blocks, &abi, &frame);
     Ok(Program {
+        pointer_layouts: interfaces.layouts.clone(),
         declaration: interfaces.declaration.clone(),
         entry: f.entry,
         frame,

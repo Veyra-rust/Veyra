@@ -389,6 +389,12 @@ def corevideo(vra, path):
     assert set(zero["sources"]) == {cbz["address"], ret["address"]}
     view = query(vra, "decompile", path, *opts)
     lines = view["lines"]
+    access, = [i for i in instructions if i["mnemonic"] == "ldr" and "#0x78" in i["arguments"]]
+    stride, = [i for i in instructions if i["mnemonic"] == "mov" and "#0x110" in i["arguments"]]
+    add, = [i for i in instructions if i["mnemonic"] == "add" and i["arguments"] == "x16, x16, x17"]
+    for instruction, displacement in [(access, "0x78"), (add, "0x110"), (stride, "0x110")]:
+        assert any("(u8 *)" in lines[l-1]["text"] and displacement in lines[l-1]["text"]
+                   for l in view["assembly_to_lines"][str(instruction["address"])])
     assert view["omitted_frame"] and not any("goto " in l["text"] for l in lines)
     from frame_matrix import cfg_path, displayed_path
     cfg = query(vra, "cfg", path, *opts)

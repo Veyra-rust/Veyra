@@ -16,6 +16,8 @@ pub struct Scalar {
     pub name: String,
     pub bits: u16,
     pub pointer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_die: Option<usize>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Argument {
@@ -23,6 +25,8 @@ pub struct Argument {
     pub register: String,
     pub bits: u16,
     pub pointer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_die: Option<usize>,
     pub name: Option<String>,
     pub type_name: Option<String>,
 }
@@ -51,8 +55,29 @@ pub struct Call {
     pub result_register: Option<String>,
     pub result_ssa: Option<String>,
 }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Qualifiers {
+    pub is_const: bool,
+    pub is_volatile: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Member {
+    pub offset: u64,
+    pub size: u64,
+    pub name: Option<String>,
+    pub pointer_type: Option<String>,
+    pub signed: bool,
+    pub qualifiers: Qualifiers,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PointerLayout {
+    pub qualifiers: Qualifiers,
+    pub stride: Option<u64>,
+    pub members: Vec<Member>,
+}
 #[derive(Default)]
 pub(crate) struct Interfaces {
+    pub layouts: Option<BTreeMap<usize, PointerLayout>>,
     pub declaration: Option<Prototype>,
     pub sites: BTreeMap<u64, Prototype>,
 }
@@ -99,6 +124,7 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
                 register: p.register.clone(),
                 bits: p.observed_bits,
                 pointer: p.address_operand,
+                pointer_die: None,
                 name: None,
                 type_name: None,
             })
@@ -148,7 +174,26 @@ pub(crate) fn recover(
         active: BTreeSet::from([f.entry]),
         known: BTreeMap::new(),
     };
-    analysis.interfaces(f, 0)
+    let mut result = analysis.interfaces(f, 0)?;
+    let mut layouts = BTreeMap::new();
+    if let Some(index) = &analysis.recorded {
+        let params = result
+            .declaration
+            .iter()
+            .flat_map(|d| &d.parameters)
+            .filter_map(|a| a.pointer_die);
+        let returns = result
+            .sites
+            .values()
+            .filter_map(|d| d.return_type.as_ref()?.pointer_die);
+        for id in params.chain(returns) {
+            layouts
+                .entry(id)
+                .or_insert_with(|| index.pointer_layout(id));
+        }
+    }
+    result.layouts = Some(layouts);
+    Ok(result)
 }
 
 // Summarize each direct target once, in callee-first order. A recursive edge
@@ -178,6 +223,7 @@ impl Recovery<'_> {
             }
         }
         Ok(Interfaces {
+            layouts: None,
             declaration: self.declaration(f.entry),
             sites,
         })
