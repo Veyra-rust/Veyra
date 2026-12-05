@@ -414,6 +414,7 @@ impl Index {
         let mut formals = Vec::new();
         let mut parameters = Vec::new();
         let (mut gpr, mut simd, mut next) = (0usize, 0usize, 0usize);
+        let mut object_parameters = Vec::new();
         let mut stack_parameters = Vec::new();
         let mut stack_cursor = Some(0u64);
         let mut complete = true;
@@ -427,7 +428,24 @@ impl Index {
             let start = next;
             let mut mapping = "register";
             let before_stack = stack_parameters.len();
-            if let Some(ty) = id.and_then(|i| self.scalar(i)) {
+            // Stage B replaces a large nonhomogeneous composite with one pointer.
+            // The source formal retains its declared type and argument position.
+            let indirect = id.and_then(|i| self.indirect_layout(i));
+            let machine_scalar = id.and_then(|i| self.scalar(i)).or_else(|| {
+                indirect.as_ref()?;
+                Some(crate::calls::Scalar {
+                    name: "address of argument copy".into(),
+                    bits: 64,
+                    pointer: true,
+                    pointer_die: None,
+                    floating_point: false,
+                })
+            });
+            let mut pointer_layout = None;
+            if let Some(ty) = machine_scalar {
+                if let Some(die) = ty.pointer_die {
+                    pointer_layout = Some(self.pointer_layout(die));
+                }
                 let reg = if ty.floating_point {
                     let n = simd;
                     simd += 1;
@@ -495,7 +513,19 @@ impl Index {
                     gpr = 8;
                 }
             }
-            if mapping == "stack" {
+            if mapping == "stack" && indirect.is_some() {
+                if let Some(off) = crate::ir::stack_args::allocate(&mut stack_cursor, 8, 8) {
+                    stack_parameters.push(crate::ir::stack_args::Parameter::declared(
+                        start,
+                        position,
+                        off,
+                        64,
+                        false,
+                        name.clone(),
+                        None,
+                    ));
+                }
+            } else if mapping == "stack" {
                 if let Some(slots) = id
                     .and_then(|id| self.stack_formal(id, &mut stack_cursor, start, position, &name))
                 {
@@ -507,6 +537,40 @@ impl Index {
             }
             all_registers &= mapping == "register";
             let mapped = mapping == "register" || stack_parameters.len() > before_stack;
+            if mapped && (indirect.is_some() || pointer_layout.is_some()) {
+                let carrier = if mapping == "register" {
+                    parameters
+                        .last()
+                        .map(|a| crate::ir::object_args::Carrier::Register(a.register.clone()))
+                } else {
+                    stack_parameters
+                        .get(before_stack)
+                        .map(|s| crate::ir::object_args::Carrier::Stack(s.offset))
+                };
+                if let Some(carrier) = carrier {
+                    let (kind, size, fields) = if let Some((size, fields)) = indirect {
+                        (crate::ir::object_args::Passing::ByValue, Some(size), fields)
+                    } else {
+                        let layout = pointer_layout.unwrap_or_default();
+                        (
+                            crate::ir::object_args::Passing::ExplicitPointer,
+                            layout.stride,
+                            layout.members,
+                        )
+                    };
+                    object_parameters.push(crate::ir::object_args::Parameter {
+                        carrier,
+                        kind,
+                        source_position: Some(position),
+                        name: name.clone(),
+                        type_name: type_name.clone(),
+                        byte_size: size,
+                        fields,
+                        accesses_truncated: false,
+                        accesses: vec![],
+                    });
+                }
+            }
             complete &= mapped;
             formals.push(crate::calls::Formal {
                 name,
@@ -518,6 +582,7 @@ impl Index {
             });
         }
         Some(crate::calls::Prototype {
+            object_parameters,
             stack_parameters,
             result_storage,
             formals,

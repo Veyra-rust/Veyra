@@ -48,7 +48,8 @@ def declarations(vra, image, flags):
     assert [p["abi_register"] for p in mixed["parameters"]] == ["d0"]
     five = declaration("five_arg")
     assert five["result_storage"]["byte_size"] == 20 and five["return_type"]["name"] == "Five"
-    assert not five["parameters"] and "result_lanes" not in five
+    assert [p["abi_register"] for p in five["parameters"]] == ["x0"] and "result_lanes" not in five
+    assert five["object_parameters"][0]["kind"] == "by_value"
     d = declaration("overflow")
     assert d["formals"][7]["mapping"] == "stack" and d["formals"][7]["operand_count"] == 2 and d["formals"][8]["operand_count"] == 1
     assert [p["abi_register"] for p in d["parameters"]] == [f"d{i}" for i in range(7)] + ["w0"]

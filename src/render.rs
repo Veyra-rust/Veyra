@@ -1,6 +1,7 @@
 mod address;
 mod float_view;
 mod frame_view;
+use crate::ir::object_args::{self, Carrier, Observation, Passing};
 use crate::ir::stack_args::{OperandUse, Parameter as StackParameter, Transfer as StackTransfer};
 use crate::{
     analysis::{Edge, Function},
@@ -16,6 +17,12 @@ pub struct Line {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pseudocode {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_parameters: Vec<object_args::Parameter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_calls: Vec<object_args::Invocation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_callers: Vec<object_args::Invocation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stack_parameters: Vec<StackParameter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -157,6 +164,9 @@ fn stack_name_for_argument(slot: &StackParameter) -> Option<String> {
     ))
 }
 struct Writer<'a> {
+    object_calls: BTreeMap<&'a str, &'a object_args::Invocation>,
+    by_value_fields: BTreeMap<&'a str, (&'a object_args::Parameter, &'a object_args::Access)>,
+    stack_copy_pointers: BTreeSet<u64>,
     stack_calls: BTreeMap<&'a str, &'a StackTransfer>,
     incoming_loads: BTreeMap<&'a str, &'a StackParameter>,
     stack_uses: BTreeMap<(&'a str, usize), (&'a StackParameter, &'a OperandUse)>,
@@ -184,6 +194,18 @@ impl<'nodes> Writer<'nodes> {
             src.extend(n.sources.iter().copied());
             ids.insert(n.id.clone());
             ids.extend(n.origins.iter().cloned());
+            if let Some(call) = self.object_calls.get(n.id.as_str()) {
+                for arg in &call.arguments {
+                    for site in arg
+                        .address_sites
+                        .iter()
+                        .chain(arg.copies.iter().flat_map(|s| [&s.load, &s.store]))
+                    {
+                        src.insert(site.instruction);
+                        ids.insert(site.ir.clone());
+                    }
+                }
+            }
             if let Some(call) = self.stack_calls.get(n.id.as_str()) {
                 for m in &call.members {
                     for w in m
@@ -326,6 +348,23 @@ impl<'nodes> Writer<'nodes> {
                 if self.addresses.enabled && matches!(op.as_str(), "load" | "store") {
                     let write = op == "store";
                     let bits = if write { args[2].bits } else { e.bits };
+                    if let Some((parameter, access)) = from
+                        .last()
+                        .filter(|n| &n.expr == e)
+                        .and_then(|n| self.by_value_fields.get(n.id.as_str()))
+                        && access.kind == *op
+                        && access.size * 8 == u64::from(bits)
+                        && let Some(name) = &parameter.name
+                    {
+                        let stored = write.then(|| self.expr(&args[2], from));
+                        return address::object_access(
+                            &ident(name),
+                            parameter,
+                            access,
+                            bits,
+                            stored.as_deref(),
+                        );
+                    }
                     if !write
                         && let Some(slot) = from
                             .last()
@@ -338,7 +377,9 @@ impl<'nodes> Writer<'nodes> {
                             == Some(slot.offset)
                         && let Some(name) = stack_name_for_argument(slot)
                     {
-                        return if slot.floating_point {
+                        return if self.stack_copy_pointers.contains(&slot.offset) {
+                            format!("(&{name})")
+                        } else if slot.floating_point {
                             format!("bits_of_f{bits}({name})")
                         } else {
                             name
@@ -739,6 +780,25 @@ impl<'nodes> Writer<'nodes> {
                                 );
                             }
                         }
+                        if let Some(binding) = self
+                            .object_calls
+                            .get(n.id.as_str())
+                            .and_then(|c| c.arguments.iter().find(|a| a.operand == pos + 1))
+                        {
+                            if binding.parameter.kind == Passing::ByValue
+                                && let Some(ty) = &binding.parameter.type_name
+                            {
+                                value = format!("*({} *)({value})", safe_text(ty));
+                            }
+                            if matches!(
+                                binding.observation,
+                                Observation::CopiedBytes | Observation::PartialCopy
+                            ) {
+                                let copied: u64 = binding.copies.iter().map(|s| s.size).sum();
+                                value =
+                                    format!("/* {copied} copied bytes in caller frame */ {value}");
+                            }
+                        }
                         args.push(value);
                     }
                     if !proto.formals.is_empty() {
@@ -853,10 +913,22 @@ impl<'nodes> Writer<'nodes> {
                     } else {
                         " /* inferred arguments */"
                     };
+                    let mut forwarded = String::new();
+                    if let Some(invocation) = self.object_calls.get(n.id.as_str()) {
+                        for binding in &invocation.arguments {
+                            if binding.observation == Observation::ForwardedAddress
+                                && binding.parameter.kind == Passing::ObservedAddress
+                                && let Some(object) = &binding.object
+                            {
+                                forwarded
+                                    .push_str(&format!(" /* forwards {} */", ident(&object.base)));
+                            }
+                        }
+                    }
                     self.line(
                         indent,
                         format!(
-                            "{result}{}({});{evidence}",
+                            "{result}{}({});{evidence}{forwarded}",
                             ident(&proto.name),
                             args.join(", ")
                         ) + &storage_name
@@ -1325,7 +1397,31 @@ impl CLike {
         if p.result_storage.is_some() {
             effects.insert("x8_in".into(), "result_storage".into());
         }
+        let by_value = || {
+            p.object_parameters
+                .iter()
+                .filter(|a| a.kind == Passing::ByValue)
+        };
+        for arg in by_value() {
+            if let (Carrier::Register(_), Some(name)) = (&arg.carrier, &arg.name) {
+                effects.insert(arg.carrier.root(), format!("(&{})", ident(name)));
+            }
+        }
         let mut w = Writer {
+            object_calls: p
+                .object_calls
+                .iter()
+                .map(|c| (c.site.ir.as_str(), c))
+                .collect(),
+            by_value_fields: by_value()
+                .flat_map(|p| p.accesses.iter().map(move |a| (a.site.ir.as_str(), (p, a))))
+                .collect(),
+            stack_copy_pointers: by_value()
+                .filter_map(|a| match a.carrier {
+                    Carrier::Stack(off) => Some(off),
+                    _ => None,
+                })
+                .collect(),
             stack_calls: p.stack_calls.iter().map(|c| (c.ir.as_str(), c)).collect(),
             incoming_loads: p
                 .stack_parameters
@@ -1727,6 +1823,9 @@ impl CLike {
             ));
         }
         Pseudocode {
+            object_parameters: p.object_parameters.clone(),
+            object_calls: p.object_calls.clone(),
+            object_callers: p.object_callers.clone(),
             stack_parameters: p.stack_parameters.clone(),
             stack_calls: p.stack_calls.clone(),
             stack_callers: p.stack_callers.clone(),

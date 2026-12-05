@@ -75,6 +75,8 @@ pub struct Argument {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prototype {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_parameters: Vec<ir::object_args::Parameter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stack_parameters: Vec<ir::stack_args::Parameter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_storage: Option<crate::ir::result_storage::Storage>,
@@ -175,6 +177,7 @@ pub struct PointerLayout {
 }
 #[derive(Default)]
 pub(crate) struct Interfaces {
+    pub object_callers: Vec<ir::object_args::Invocation>,
     pub stack_callers: Vec<ir::stack_args::Transfer>,
     pub storage_reads: Vec<crate::ir::result_storage::CallerRead>,
     pub macho: bool,
@@ -273,6 +276,7 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
         })
         .collect();
     Some(Prototype {
+        object_parameters: program.object_parameters.clone(),
         stack_parameters: program.stack_parameters.clone(),
         result_storage: program.result_storage.clone(),
         formals: vec![],
@@ -527,6 +531,18 @@ impl Recovery<'_> {
                     &interfaces,
                 )?;
                 for call in program
+                    .object_calls
+                    .iter()
+                    .filter(|c| verified.contains(&c.site.instruction))
+                {
+                    if result.object_callers.len() >= 128 {
+                        result.caller_diagnostic =
+                            Some("object argument caller limit reached".into());
+                        break;
+                    }
+                    result.object_callers.push(call.clone());
+                }
+                for call in program
                     .stack_calls
                     .iter()
                     .filter(|c| verified.contains(&c.instruction))
@@ -576,10 +592,11 @@ impl Recovery<'_> {
             return Ok(p.clone());
         }
         let declared = self.declaration(target);
-        if declared
-            .as_ref()
-            .is_some_and(|d| d.result_storage.is_none() && d.stack_parameters.is_empty())
-        {
+        if declared.as_ref().is_some_and(|d| {
+            d.result_storage.is_none()
+                && d.stack_parameters.is_empty()
+                && d.object_parameters.is_empty()
+        }) {
             self.known.insert(target, declared.clone());
             return Ok(declared);
         }
@@ -605,6 +622,7 @@ impl Recovery<'_> {
                 &nested,
             )?;
             if let Some(mut signature) = declared.clone() {
+                signature.object_parameters = p.object_parameters;
                 signature.result_storage = p.result_storage;
                 signature.observed_caller_stack =
                     p.stack_parameters.iter().any(|s| !s.reads.is_empty());

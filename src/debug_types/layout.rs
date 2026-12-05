@@ -157,7 +157,7 @@ impl Index {
         }
     }
 
-    pub(super) fn result_storage(&self, id: usize) -> Option<crate::ir::result_storage::Storage> {
+    pub(super) fn indirect_layout(&self, id: usize) -> Option<(u64, Vec<Member>)> {
         let t = self.unqualified(id, &mut Qualifiers::default())?;
         let size = t.byte_size?;
         if size <= 16
@@ -174,9 +174,11 @@ impl Index {
         {
             return None;
         }
-        let fields = self
-            .layout_members(t, size)
-            .unwrap_or_default()
+        Some((size, self.layout_members(t, size).unwrap_or_default()))
+    }
+    pub(super) fn result_storage(&self, id: usize) -> Option<crate::ir::result_storage::Storage> {
+        let (size, members) = self.indirect_layout(id)?;
+        let fields = members
             .into_iter()
             .map(|m| crate::ir::result_storage::Field {
                 offset: m.offset,

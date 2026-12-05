@@ -313,6 +313,12 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                 Ok(p) => {
                     let mut result =
                         json!({"address":a,"recorded":recorded,"inferred":p.signature});
+                    if !p.object_parameters.is_empty() {
+                        result["object_parameters"] = json!(p.object_parameters);
+                    }
+                    if !p.object_callers.is_empty() {
+                        result["object_callers"] = json!(p.object_callers);
+                    }
                     if !p.stack_parameters.is_empty() {
                         result["stack_parameters"] = json!(p.stack_parameters);
                     }

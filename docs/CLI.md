@@ -57,6 +57,8 @@ Integer and pointer arguments use up to eight general-purpose registers. Scalars
 
 For an ARM64 Mach-O result returned through `x8`, inspect `result_storage` in `signature --json`, or `storage_accesses` in the caller's `ir --json` and `decompile --json`. These connect the incoming address, member byte ranges, calls, defining stores and consuming loads. [Worked indirect-return example](CALLS.md#caller-provided-result-storage-on-arm64-mach-o)
 
+For an ARM64 Mach-O object argument, use `signature --json` on the callee to inspect its declaration, pointer carrier and observed accesses. In the caller, `ir --json` and `decompile --json` expose `object_calls`. Each binding identifies the argument address, recovered source loads and copy stores, and the callee's access offsets translated into the caller's address space. [By-value and explicit-pointer example](CALLS.md#indirect-by-value-arguments-on-arm64-mach-o)
+
 ### Disassemble an address range
 
 `vra FILE --start-address START --stop-address STOP` decodes consecutive instructions in the half-open virtual address range `[START, STOP)`. The file and flags may appear in either order. The explicit form is `vra disasm FILE --start-address START --stop-address STOP`. Both accept `--json`, decimal or hexadecimal addresses, and `--start-address=VALUE` and `--stop-address=VALUE`.

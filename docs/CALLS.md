@@ -193,4 +193,37 @@ vra ir delta.dylib --function invoke_delta --debug-file "$dwarf" --json |
 
 `stack_calls` reports each outgoing call separately. `stack_callers` provides the reverse link for verified direct callers. The call's `stack_argument` operand samples its incoming memory SSA at its own SP plus the member's offset. Each incoming read records its physical width, IR ID and instruction address. A scalar floating-point use records its operand index, byte offset, width and the copies or spills along the way. Indices zero and one are the left and right arithmetic operands. With no declaration, source names and grouping remain unknown.
 
-For a partial overwrite, `byte_pieces` identifies the writers of the affected and surviving bytes. A writer can have a known address and an uncertain value, such as a byte loaded from an external pointer. Veyra uses `value_uncertain` to distinguish those facts. Unknown aliases, unresolved calls and unsupported layouts can prevent a unique attribution. The current named mappings cover ordinary fixed-arity scalars, homogeneous float/double aggregates, and small naturally laid-out scalar structures passed directly after GPR exhaustion. Variadic calls and aggregate arguments passed by an implicit pointer require separate recovery. [Fixtures and numerical checks](../tests/stack_hfa_matrix.py)
+For a partial overwrite, `byte_pieces` identifies the writers of the affected and surviving bytes. A writer can have a known address and an uncertain value, such as a byte loaded from an external pointer. Veyra uses `value_uncertain` to distinguish those facts. Unknown aliases, unresolved calls and unsupported layouts can prevent a unique attribution. The current named mappings cover ordinary fixed-arity scalars, homogeneous float/double aggregates, and small naturally laid-out scalar structures passed directly after GPR exhaustion. Variadic calls remain unsupported. [Fixtures and numerical checks](../tests/stack_hfa_matrix.py)
+
+## Indirect by-value arguments on ARM64 Mach-O
+
+For a fixed-arity C function taking `Words w`, where `Words` contains three 64-bit integers, the caller supplies the address of its argument copy in the next integer argument register. After eight integer registers have been consumed, the address occupies one aligned eight-byte stack slot. The formal still has type `Words`. A homogeneous argument of three doubles fits in three SIMD registers when enough registers are available. A function that also returns `Words` receives a separate destination in `x8`. [Arm procedure call standard, parameter passing](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#parameter-passing)
+
+The optimized fixture has identical machine code for `change_value(Words w)` and `change_pointer(Words *w)`. Both load eight bytes at the incoming address plus 16, add five, store the new value and reload it. Each caller adds the result to the original object's final `last` field. Starting with `last = 11` gives these results.
+
+| Caller | Address supplied | Callee writes | Original last | Caller returns |
+| --- | --- | --- | ---: | ---: |
+| `use_value` | Address of 24 copied bytes | Copy at byte 16 | 11 | 27 |
+| `use_pointer` | Incoming pointer | Original at byte 16 | 16 | 32 |
+| `pointer_to_copy` | Address of 24 copied bytes, passed to the pointer formal | Copy at byte 16 | 11 | 27 |
+
+With a matching dSYM the two store expressions read `w.last = …` and `w->last = …`. Without the companion, both callees report `observed_address`. The caller's `copied_bytes` or `forwarded_address` observation describes that invocation. The declared source type stays unknown. [Caller](../tests/fixtures/byval_caller.c) · [Callee](../tests/fixtures/byval.c)
+
+To reproduce the copy and inspect the associated addresses on macOS, run these commands from the repository root.
+
+```sh
+out=$(mktemp -d)
+clang -arch arm64 -O2 -g -c tests/fixtures/byval.c -o "$out/callee.o"
+clang -arch arm64 -O2 -g -c tests/fixtures/byval_caller.c -o "$out/caller.o"
+clang -arch arm64 -dynamiclib "$out/caller.o" "$out/callee.o" -o "$out/words.dylib"
+dsymutil "$out/words.dylib"
+dwarf="$out/words.dylib.dSYM/Contents/Resources/DWARF/words.dylib"
+vra decompile "$out/words.dylib" --debug-file "$dwarf" --function change_value
+vra ir "$out/words.dylib" --function use_value --json |
+  jq '.object_calls[] | {instruction, arguments: [.arguments[] |
+      {carrier, kind, object, observation, copies, accesses}]}'
+```
+
+`address_sites` identifies instructions that compute or move the carrier, including a proven store to an outgoing pointer slot. `copies` uses offsets relative to the supplied address. Each span links a source address and load to a destination store. Each bound callee access gives its instruction address, width and signed byte offset. Its `caller_address` expresses the same bytes relative to a caller SSA value or entry SP. `object_callers` provides the reverse link from a callee to verified direct calls. In calls with an indirect return, `result_object` records the independent destination.
+
+Copy recovery inspects at most 256 bytes per argument, from the memory state at that call. It attributes ranges only when a unique reaching store preserves bits from an identifiable load. A one-byte overwrite removes that byte from the recovered copy. A store through a possibly aliasing address can leave the entire copy unresolved. For an untyped input, the inspected extent is bounded by the furthest observed nonnegative access. The current implementation tracks copies into caller-frame storage. Heap destinations, library copy routines and complex pointer arithmetic can leave source bytes unattributed. [Compiler and execution matrix](../tests/byval_matrix.py)

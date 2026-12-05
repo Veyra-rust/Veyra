@@ -176,10 +176,11 @@ pub struct CallerRead {
     #[serde(flatten)]
     pub access: Access,
 }
-#[derive(Clone, PartialEq, Eq)]
-struct Address {
-    base: String,
-    off: i64,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Address {
+    pub base: String,
+    #[serde(rename = "offset")]
+    pub off: i64,
 }
 impl Address {
     fn entry(name: &str) -> Self {
@@ -193,23 +194,26 @@ impl Address {
             .then(|| self.off.checked_sub(base.off)?.try_into().ok())
             .flatten()
     }
-    fn private(&self, size: u64) -> bool {
+    pub(super) fn private(&self, size: u64) -> bool {
         self.base == "sp_in" && i128::from(self.off) + i128::from(size) <= 0
     }
-    fn disjoint(&self, size: u64, other: &Self, n: u64) -> bool {
+    fn disjoint(&self, size: u64, other: &Self, n: u64, result_pointer_known: bool) -> bool {
         if self.base == other.base {
             i128::from(self.off) + i128::from(size) <= i128::from(other.off)
                 || i128::from(other.off) + i128::from(n) <= i128::from(self.off)
         } else {
             // An incoming result object belongs to the caller. A callee's
             // private frame allocation is distinct from that live object.
-            (self.private(size) && other.base == "x8_in" && other.off >= 0)
-                || (other.private(n) && self.base == "x8_in" && self.off >= 0)
+            result_pointer_known
+                && ((self.private(size) && other.base == "x8_in" && other.off >= 0)
+                    || (other.private(n) && self.base == "x8_in" && self.off >= 0))
         }
     }
 }
 pub(super) struct Analysis<'a> {
     entry: u64,
+    pub(super) result_pointer_known: bool,
+    pub(super) incoming_pointers: BTreeMap<String, String>,
     pub(super) defs: BTreeMap<&'a str, (&'a Node, u64)>,
     pub(super) stack: BTreeMap<String, Offset>,
 }
@@ -248,6 +252,8 @@ impl<'a> Analysis<'a> {
             .collect();
         Self {
             entry,
+            result_pointer_known: true,
+            incoming_pointers: BTreeMap::new(),
             defs,
             stack: frame::offsets(blocks, "sp_in"),
         }
@@ -264,7 +270,7 @@ impl<'a> Analysis<'a> {
 
     // Unknown SSA values can still identify a base for an exact same-value
     // comparison. Distinct symbolic bases are never assumed disjoint.
-    fn address(&self, e: &Expr, budget: &mut usize) -> Option<Address> {
+    pub(super) fn address(&self, e: &Expr, budget: &mut usize) -> Option<Address> {
         step(budget)?;
         if e.bits != 64 {
             return None;
@@ -277,6 +283,9 @@ impl<'a> Analysis<'a> {
         }
         match &e.term {
             Term::Value(v) => {
+                if let Some(base) = self.incoming_pointers.get(v) {
+                    return Some(Address::entry(base));
+                }
                 if let Some((n, _)) = self.defs.get(v.as_str())
                     && n.dest.as_ref() == Some(v)
                     && let Some(p) = self.address(&n.expr, budget)
@@ -297,7 +306,7 @@ impl<'a> Analysis<'a> {
                 };
                 Some(p)
             }
-            Term::Apply(op, a) if op == "load" => {
+            Term::Apply(op, a) if matches!(op.as_str(), "load" | "stack_argument") => {
                 let (saved, _) = self.spill(a, e.bits, budget)?;
                 self.address(saved, budget)
             }
@@ -344,7 +353,12 @@ impl<'a> Analysis<'a> {
             {
                 return Some((&store[2], n, delta.try_into().ok()?));
             }
-            if !address.disjoint(size, &dst, u64::from(store[2].bits.div_ceil(8))) {
+            if !address.disjoint(
+                size,
+                &dst,
+                u64::from(store[2].bits.div_ceil(8)),
+                self.result_pointer_known,
+            ) {
                 return None;
             }
             mem = value(&store[0])?;
@@ -451,7 +465,7 @@ impl<'a> Analysis<'a> {
             })
             .then_some(fst)
     }
-    fn read_access(
+    pub(super) fn read_access(
         &self,
         memory: &str,
         address: &Address,
@@ -526,7 +540,7 @@ impl<'a> Analysis<'a> {
                     ..Default::default()
                 };
             }
-            if address.disjoint(size, &dst, nbytes)
+            if address.disjoint(size, &dst, nbytes, self.result_pointer_known)
                 && let Some(prev) = value(&a[0])
             {
                 return self.reaching(prev, address, size, off, budget);

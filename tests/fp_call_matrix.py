@@ -10,7 +10,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 POISON = 0xdeadbeefc0ffeeead15ea5edabad1dea
 
 
-def execute(programs, name, registers, calls, memory=None, sp=0x10000):
+def execute(programs, name, registers, calls, memory=None, sp=0x10000, *, candidate_register=None):
     p = programs[name]
     blocks = {b["address"]: b for b in p["blocks"]}
     state = {f"{r}_in": v for r, v in registers.items()}
@@ -31,6 +31,10 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000):
             return POISON
         op, args = v
         a = [read(x) for x in args]
+        if op == "abi_return_candidates":
+            # The test harness knows the real caller ABI even in a stripped image.
+            assert candidate_register in ("x0", "v0")
+            return a[0 if candidate_register == "x0" else 1]
         if op in ("hfa_return", "observed_fp_lanes"):
             lanes = p["signature"]["result_lanes"]
             assert len(lanes) == len(a)
@@ -106,7 +110,8 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000):
                     child_sp = read(expr["args"][1][1])-slot["offset"]
                     stack[f'sp+{slot["offset"]}'] = read(expr)
                 calls.append((target, supplied | stack))
-                low = execute(programs, target, supplied, calls, memory, child_sp)
+                low = execute(programs, target, supplied, calls, memory, child_sp,
+                              candidate_register=candidate_register)
                 for out in n["outputs"]:
                     state[out] = 0 if out.startswith(("fpcr_", "fpsr_", "memory_")) else POISON
                 if location:

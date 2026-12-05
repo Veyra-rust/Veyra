@@ -2,6 +2,7 @@
 pub(crate) mod a64_auth;
 mod a64_memory;
 pub(crate) mod fp_abi;
+pub mod object_args;
 mod predication;
 pub mod result_storage;
 pub mod stack_args;
@@ -98,6 +99,12 @@ pub struct IrBlock {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Program {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_parameters: Vec<object_args::Parameter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_calls: Vec<object_args::Invocation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_callers: Vec<object_args::Invocation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stack_parameters: Vec<stack_args::Parameter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1378,6 +1385,16 @@ pub(crate) fn lift_with_calls(
             s.position = gprs + simd + i;
         }
     }
+    let (object_parameters, object_calls) = if interfaces.macho {
+        object_args::analyze(
+            f.entry,
+            &blocks,
+            interfaces.declaration.as_ref(),
+            &stack_parameters,
+        )
+    } else {
+        (vec![], vec![])
+    };
     let declared_storage = interfaces
         .declaration
         .as_ref()
@@ -1488,6 +1505,9 @@ pub(crate) fn lift_with_calls(
         abi.name
     };
     Ok(Program {
+        object_parameters,
+        object_calls,
+        object_callers: interfaces.object_callers.clone(),
         stack_parameters,
         stack_calls,
         stack_callers: interfaces.stack_callers.clone(),

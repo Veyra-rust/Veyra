@@ -192,6 +192,50 @@ fn displacement(base: String, subtract: bool, n: i64) -> String {
     };
     format!("{base} {sign} {size}")
 }
+fn member_value(field: String, m: &Member, bits: u16, stored: Option<&str>) -> String {
+    // A machine load yields a bit-vector, even for signed C members.
+    match (stored, &m.pointer_type) {
+        (Some(value), Some(pointer)) => format!("{field} = ({pointer})({value})"),
+        (Some(value), None) => format!("{field} = {value}"),
+        (None, Some(_)) => format!("(uintptr_t)({field})"),
+        (None, None) if m.signed => format!("({})({field})", ty(bits)),
+        _ => field,
+    }
+}
+
+pub(super) fn object_access(
+    name: &str,
+    parameter: &crate::ir::object_args::Parameter,
+    access: &crate::ir::object_args::Access,
+    bits: u16,
+    stored: Option<&str>,
+) -> String {
+    let start = i128::from(access.offset);
+    let end = start + i128::from(access.size);
+    let mut qualifiers_seen = Qualifiers::default();
+    for member in &parameter.fields {
+        if start < i128::from(member.offset) + i128::from(member.size)
+            && i128::from(member.offset) < end
+        {
+            qualifiers_seen.is_volatile |= member.qualifiers.is_volatile;
+            qualifiers_seen.is_const |= member.qualifiers.is_const;
+            if let Some(field) = &access.field
+                && member.name.as_ref() == Some(field)
+                && (stored.is_none() || !member.qualifiers.is_const)
+            {
+                return member_value(format!("{name}.{field}"), member, bits, stored);
+            }
+        }
+    }
+    if stored.is_some() {
+        qualifiers_seen.is_const = false;
+    }
+    let q = qualifiers(qualifiers_seen);
+    let ptr = displacement(format!("({q}u8 *)&{name}"), false, access.offset);
+    let field = format!("*({q}{} *)({ptr})", ty(bits));
+    stored.map_or_else(|| field.clone(), |v| format!("{field} = {v}"))
+}
+
 impl<'nodes> Writer<'nodes> {
     pub(super) fn byte_sum<'a>(
         &self,
@@ -258,14 +302,7 @@ impl<'nodes> Writer<'nodes> {
                 } else {
                     format!("{base}[{index}].{name}")
                 };
-                // A machine load yields a bit-vector, even for signed C members.
-                return match (stored, &m.pointer_type) {
-                    (Some(value), Some(pointer)) => format!("{field} = ({pointer})({value})"),
-                    (Some(value), None) => format!("{field} = {value}"),
-                    (None, Some(_)) => format!("(uintptr_t)({field})"),
-                    (None, None) if m.signed => format!("({})({field})", ty(bits)),
-                    _ => field,
-                };
+                return member_value(field, m, bits, stored);
             }
             if let Some(bytes) = address.bytes {
                 known_address = Some(displacement(
