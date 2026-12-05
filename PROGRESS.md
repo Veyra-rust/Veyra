@@ -27,6 +27,8 @@ Veyra can take a compiled function from a file on disk to assembly, a control-fl
 
 ## Verification and distribution
 
+- **Conditional callback selection.** ARM64 and ARM64e Mach-O analysis follows declared callbacks through `csel`, register joins and private stack spills. Compatible alternatives recover typed calls. Conflicting or incomplete alternatives keep an unknown signature. Execution tests verify both paths of `x - selected(y, x)` and the write observed after a selected void callback. [Worked example and JSON fields](docs/CALLS.md#conditional-callback-selection)
+
 - **Typed ARM64 Mach-O callbacks.** A matching dSYM and a verified target origin recover the arguments and result of a register-passed scalar callback. For `op(y, x) - x`, the ARM64e output retains instruction key A and the zero modifier on `blraaz`. The call graph leaves the address unresolved. Optimized and unoptimized fixtures cover register shuffles, pointer spills, a second callback parameter, and a pointer loaded from an unrelated slot. [Example and coverage](docs/CALLS.md#typed-callbacks-on-arm64-mach-o)
 
 - **ARM64 Mach-O scalar variadic calls.** A matching dSYM preserves the fixed parameters, ellipsis and result register. Each invocation links outgoing stores to observed callee reads and arithmetic uses, including post-indexed loads and a conditional `va_arg`. The weighted fixture follows a float through its promotion to double and produces 7.5 and 6.0 at both optimization levels on ARM64 and ARM64e. Unread stack writes remain invocation-specific candidates. [Worked example and limits](docs/CALLS.md#scalar-variadic-calls-on-arm64-mach-o) · [Compiler and execution tests](tests/variadic_matrix.py)

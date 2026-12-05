@@ -29,3 +29,59 @@ typedef double (*VariadicOp)(double, ...);
 double apply_variadic(VariadicOp op, double x, double y) {
     return op(y, x) - x;
 }
+
+typedef double Coordinate;
+typedef Coordinate (*OtherOp)(Coordinate, Coordinate);
+
+double choose(int flag, Op a, Op b, double x, double y) {
+    Op selected = flag ? a : b;
+    return x - selected(y, x);
+}
+
+double choose_alias(int flag, OtherOp a, Op b, double x, double y) {
+    return x - (flag ? a : b)(y, x);
+}
+
+typedef void (*Write)(int *);
+void put_three(int *p) { *p = 3; }
+void put_seven(int *p) { *p = 7; }
+
+int choose_writer(int flag, Write a, Write b, int *p) {
+    (flag ? a : b)(p);
+    return *p;
+}
+
+typedef double (*OtherShape)(int, int);
+double choose_conflict(int flag, Op a, OtherShape b, double x, double y) {
+    return x - (flag ? a : (Op)b)(y, x);
+}
+double choose_incomplete(int flag, Op a, Op const *slot, double x, double y) {
+    return x - (flag ? a : *slot)(y, x);
+}
+
+// Keep the join in a register even when Clang would if-convert it to CSEL.
+double choose_join(int flag, Op a, Op b, double x, double y) {
+#if defined(__aarch64__)
+    Op selected;
+    __asm__ volatile("cbz %w1, 1f\n\t"
+                     "mov %0, %2\n\tb 2f\n"
+                     "1: mov %0, %3\n2:"
+                     : "=&r"(selected) : "r"(flag), "r"(a), "r"(b));
+#else
+    Op selected = flag ? a : b;
+#endif
+    return x - selected(y, x);
+}
+
+typedef void (*WriteFloat)(float *);
+int choose_pointee_conflict(int flag, Write a, WriteFloat b, int *p) {
+    (flag ? a : (Write)b)(p);
+    return *p;
+}
+
+typedef void (*WriteDouble)(double *);
+void clear_double(double *p) { __builtin_memset(p, 0, sizeof(*p)); }
+double choose_local(int flag, WriteDouble a, WriteDouble b, double x) {
+    (flag ? a : b)(&x);
+    return x;
+}

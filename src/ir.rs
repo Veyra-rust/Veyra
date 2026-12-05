@@ -78,6 +78,8 @@ fn mask(w: u16) -> u64 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Node {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_callback: Option<Box<crate::calls::UnresolvedCallback>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<crate::calls::Call>,
     pub id: String,
     pub sources: Vec<u64>,
@@ -400,6 +402,7 @@ impl Context<'_> {
 }
 fn raw_node(i: &Instruction, n: usize, kind: &str, dest: Option<String>, expr: Expr) -> Node {
     Node {
+        unresolved_callback: None,
         call: None,
         id: format!("i{:x}_{n}", i.address),
         sources: vec![i.address],
@@ -791,6 +794,19 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
         {
             Expr::op("shl", width, vec![read(1)?, read(2)?])
         }
+        "csel" if c.arch.starts_with("arm64") && ops.len() == 3 => {
+            let code = i.select_condition?;
+            let predicate = match code {
+                0..=13 => Expr::op(
+                    crate::arm::Condition::from_encoding(code)?.test(),
+                    1,
+                    vec![Expr::reg("flags", 0)],
+                ),
+                14 | 15 => Expr::c(1, 1),
+                _ => return None,
+            };
+            Expr::op("select", width, vec![predicate, read(1)?, read(2)?])
+        }
         "mov" | "movabs" | "movz" if ops.len() == 2 => read(1)?,
         "sxtw"
             if c.arch.starts_with("arm64")
@@ -1114,6 +1130,13 @@ pub(crate) fn lift_with_calls(
                 i.arm_mode.and_then(|m| m.arch()).unwrap_or(&f.arch),
                 &abi,
             ) {
+                if n.kind == "call" {
+                    n.unresolved_callback = interfaces
+                        .unresolved_callbacks
+                        .get(&i.address)
+                        .cloned()
+                        .map(Box::new);
+                }
                 let tail = n.kind == "jump" && interfaces.sites.contains_key(&i.address);
                 if (tail || n.kind == "call")
                     && let Some(proto) = interfaces.sites.get(&i.address)
@@ -1244,6 +1267,7 @@ pub(crate) fn lift_with_calls(
                             incoming: vec![],
                             outputs: vec![],
                             text: None,
+                            unresolved_callback: None,
                             call: None,
                         });
                     }
@@ -1329,6 +1353,7 @@ pub(crate) fn lift_with_calls(
                     });
                 }
                 phis.push(Node {
+                    unresolved_callback: None,
                     call: None,
                     id: dest.clone(),
                     sources: vec![b.address],
@@ -1351,7 +1376,7 @@ pub(crate) fn lift_with_calls(
         for n in &mut b.nodes {
             resolve(&mut n.expr, &state);
             if let Some(c) = &mut n.call
-                && c.prototype.variadic
+                && (c.prototype.variadic || c.indirect_target.is_some())
             {
                 c.stack_pointer = Some(Expr {
                     bits: 64,

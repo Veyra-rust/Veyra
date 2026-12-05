@@ -201,8 +201,14 @@ impl<'nodes> Writer<'nodes> {
             src.extend(n.sources.iter().copied());
             ids.insert(n.id.clone());
             ids.extend(n.origins.iter().cloned());
-            if let Some(target) = n.call.as_ref().and_then(|c| c.indirect_target.as_ref()) {
-                for site in &target.origin.definitions {
+            if let Some(origin) = n
+                .call
+                .as_ref()
+                .and_then(|c| c.indirect_target.as_ref())
+                .map(|t| &t.origin)
+                .or_else(|| n.unresolved_callback.as_ref().map(|t| &t.origin))
+            {
+                for site in &origin.definitions {
                     src.insert(site.instruction);
                     ids.insert(site.ir.clone());
                 }
@@ -265,6 +271,50 @@ impl<'nodes> Writer<'nodes> {
             ir: ids.into_iter().collect(),
         });
     }
+    fn authenticated(pointer: String, expr: &Expr, render: impl FnOnce(&Expr) -> String) -> String {
+        if let Term::Apply(auth, parts) = &expr.term
+            && matches!(auth.as_str(), "ptrauth_auth_ia" | "ptrauth_auth_ib")
+        {
+            return format!("{auth}({pointer}, {})", render(&parts[1]));
+        }
+        pointer
+    }
+    fn callback<'a>(
+        &self,
+        binding: &crate::calls::CallbackBinding,
+        from: &mut Vec<&'a Node>,
+    ) -> String
+    where
+        'nodes: 'a,
+    {
+        use crate::calls::CallbackBinding;
+        match binding {
+            CallbackBinding::Unknown { unresolved } => self.expr(unresolved, from),
+            CallbackBinding::Parameter { name, .. } => ident(name),
+            CallbackBinding::Selected { selection: s } => {
+                let condition = self.expr(&s.condition, from);
+                format!(
+                    "({condition} ? {} : {})",
+                    self.callback(&s.when_true, from),
+                    self.callback(&s.when_false, from)
+                )
+            }
+            CallbackBinding::Joined { incoming, .. } => {
+                let arms = incoming
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "block_{:x} => {}",
+                            a.predecessor,
+                            self.callback(&a.value, from)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                format!("phi({})", arms.join(", "))
+            }
+        }
+    }
+
     fn expr<'a>(&self, e: &Expr, from: &mut Vec<&'a Node>) -> String
     where
         'nodes: 'a,
@@ -1024,14 +1074,15 @@ impl<'nodes> Writer<'nodes> {
                             }
                         }
                     }
-                    let mut callee = ident(&proto.name);
-                    if let Some(target) = &call.indirect_target
-                        && let Term::Apply(auth, parts) = &operands[target.operand].term
-                        && matches!(auth.as_str(), "ptrauth_auth_ia" | "ptrauth_auth_ib")
-                    {
-                        let modifier = self.expr(&parts[1], &mut from);
-                        callee = format!("{auth}({callee}, {modifier})");
-                    }
+                    let callee = call.indirect_target.as_ref().map_or_else(
+                        || ident(&proto.name),
+                        |t| {
+                            let pointer = self.callback(&t.origin.binding, &mut from);
+                            Self::authenticated(pointer, &operands[t.operand], |e| {
+                                self.expr(e, &mut from)
+                            })
+                        },
+                    );
                     self.line(
                         indent,
                         format!(
@@ -1049,7 +1100,12 @@ impl<'nodes> Writer<'nodes> {
                         && op == "indirect_call"
                     {
                         let mut from = vec![n];
-                        let target = self.expr(&operands[0], &mut from);
+                        let target = if let Some(t) = &n.unresolved_callback {
+                            let pointer = self.callback(&t.origin.binding, &mut from);
+                            Self::authenticated(pointer, &operands[0], |e| self.expr(e, &mut from))
+                        } else {
+                            self.expr(&operands[0], &mut from)
+                        };
                         self.line(
                             indent,
                             format!("state after_{} = call_unknown_signature({target});", n.id),

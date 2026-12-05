@@ -220,6 +220,7 @@ impl Decoder for AArch64 {
             size: 4,
             arm_mode: None,
             predicate: None,
+            select_condition: (decoded.id == Id::CSEL).then_some(((decoded.word >> 12) & 15) as u8),
             mnemonic: decoded.mnemonic().into(),
             arguments,
             operands,

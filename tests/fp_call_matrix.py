@@ -82,6 +82,13 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000, *, candid
             return (a[0]*a[1]) % (1 << w)
         if op == "shl":
             return (a[0] << a[1]) % (1 << w)
+        if op == "select":
+            return a[1] if a[0] else a[2]
+        if op in ("cc_eq", "cc_ne"):
+            left, right = a[0]
+            return (left == right) == (op == "cc_eq")
+        if op == "void":
+            return None
         if op == "flags_sub":
             return tuple(a)
         if op == "indirect_result":
@@ -130,6 +137,9 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000, *, candid
                               candidate_register=candidate_register, runtime_targets=runtime_targets)
                 for out in n["outputs"]:
                     state[out] = 0 if out.startswith(("fpcr_", "fpsr_", "memory_")) else POISON
+                if (c.get("return_type") or {}).get("name") == "void":
+                    assert low is None and c.get("result_ssa") is None
+                    continue
                 if location:
                     if c["result_ssa"]:
                         state[c["result_ssa"]] = low

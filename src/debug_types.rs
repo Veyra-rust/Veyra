@@ -425,6 +425,7 @@ impl Index {
                 decl.callback_parameters
                     .push(crate::calls::CallbackParameter {
                         position,
+                        types: self.callback_types(subroutine),
                         entry_register: a.register.clone(),
                         pointer_die: pointer,
                         subroutine_die: subroutine.offset,
@@ -433,6 +434,54 @@ impl Index {
             }
         }
         Some(decl)
+    }
+    fn callback_types(&self, sub: &Record) -> Option<Vec<crate::calls::CallbackType>> {
+        use crate::calls::CallbackType;
+        fn key(index: &Index, id: usize, outer: bool, depth: usize) -> Option<CallbackType> {
+            let next = depth.checked_sub(1)?;
+            let r = index.records.get(&id)?;
+            match r.kind {
+                "typedef" => key(index, r.type_offset?, outer, next),
+                "const_type" | "restrict_type" | "volatile_type" if outer => {
+                    key(index, r.type_offset?, outer, next)
+                }
+                "const_type"
+                | "restrict_type"
+                | "volatile_type"
+                | "pointer_type"
+                | "reference_type"
+                | "rvalue_reference_type" => {
+                    let to = match r.type_offset {
+                        Some(id) => key(index, id, false, next)?,
+                        None if r.kind == "pointer_type" && !r.has_type => CallbackType::Void,
+                        None => return None,
+                    };
+                    Some(CallbackType::Derived(r.kind, Box::new(to)))
+                }
+                "base_type" => Some(CallbackType::Scalar(
+                    r.name.clone()?,
+                    r.attributes.get("encoding")?.as_str()?.into(),
+                    r.byte_size?,
+                )),
+                "enumeration_type" | "structure_type" | "union_type" | "class_type" => {
+                    Some(CallbackType::Nominal(id))
+                }
+                _ => None,
+            }
+        }
+        let mut types = vec![match sub.type_offset {
+            Some(id) => key(self, id, true, 32)?,
+            None if !sub.has_type => CallbackType::Void,
+            None => return None,
+        }];
+        for formal in self.formals(&[sub]).0 {
+            let id = self
+                .lineage(formal.offset)
+                .iter()
+                .find_map(|r| r.type_offset)?;
+            types.push(key(self, id, true, 32)?);
+        }
+        Some(types)
     }
     fn callback_type(&self, pointer: usize) -> Option<&Record> {
         let p = self.records.get(&pointer)?;

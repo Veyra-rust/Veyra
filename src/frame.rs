@@ -167,48 +167,103 @@ pub(crate) fn private_leaf(p: &crate::ir::Program) -> bool {
 }
 
 /// Recover an exact private spill through its memory SSA token. Unknown or
-/// overlapping writes, calls and joins end the proof.
+/// overlapping writes and calls end the proof. Joins retain each reaching store.
+pub(crate) enum StackSource<'a> {
+    Store(&'a crate::ir::Node),
+    Join(&'a crate::ir::Node, Vec<StackSource<'a>>),
+}
+
+impl<'a> StackSource<'a> {
+    fn unique_store(&self) -> Option<&'a crate::ir::Node> {
+        match self {
+            Self::Store(n) => Some(n),
+            Self::Join(_, arms) => {
+                let first = arms.first()?.unique_store()?;
+                arms[1..]
+                    .iter()
+                    .all(|a| a.unique_store().is_some_and(|n| n.id == first.id))
+                    .then_some(first)
+            }
+        }
+    }
+}
+
+/// Follow the memory version at a load. Each feasible predecessor must prove a
+/// full-width store to this slot. Unknown aliases, calls and overlaps stop a path.
+pub(crate) fn stack_source<'a>(
+    load: &Expr,
+    offsets: &BTreeMap<String, Offset>,
+    def: &impl Fn(&str) -> Option<&'a crate::ir::Node>,
+    budget: &mut usize,
+) -> Option<StackSource<'a>> {
+    let Term::Apply(op, a) = &load.term else {
+        return None;
+    };
+    let Offset::Known(off) = affine(a.get(1)?, offsets, "sp_in") else {
+        return None;
+    };
+    let end = i128::from(off) + i128::from(load.bits.div_ceil(8));
+    if op != "load" || end > 0 || load.bits == 0 {
+        return None;
+    }
+    fn reaching<'a>(
+        token: &Expr,
+        range: (i64, i128, u16),
+        offsets: &BTreeMap<String, Offset>,
+        def: &impl Fn(&str) -> Option<&'a crate::ir::Node>,
+        budget: &mut usize,
+    ) -> Option<StackSource<'a>> {
+        *budget = budget.checked_sub(1)?;
+        let Term::Value(v) = &token.term else {
+            return None;
+        };
+        let n = def(v)?;
+        if n.dest.as_ref() != Some(v) {
+            return None;
+        }
+        let Term::Apply(op, args) = &n.expr.term else {
+            return None;
+        };
+        if op == "phi" && n.kind == "phi" && !args.is_empty() && args.len() == n.incoming.len() {
+            let arms = args
+                .iter()
+                .map(|arg| reaching(arg, range, offsets, def, budget))
+                .collect::<Option<_>>()?;
+            let joined = StackSource::Join(n, arms);
+            return Some(match joined.unique_store() {
+                Some(store) => StackSource::Store(store),
+                None => joined,
+            });
+        }
+        if op != "store" {
+            return None;
+        }
+        let (off, end, bits) = range;
+        let Offset::Known(dst) = affine(&args[1], offsets, "sp_in") else {
+            return None;
+        };
+        if off == dst && args[2].bits == bits {
+            return Some(StackSource::Store(n));
+        }
+        if i128::from(dst) < end
+            && i128::from(off) < i128::from(dst) + i128::from(args[2].bits.div_ceil(8))
+        {
+            return None;
+        }
+        reaching(&args[0], range, offsets, def, budget)
+    }
+    reaching(&a[0], (off, end, load.bits), offsets, def, budget)
+}
+
 pub(crate) fn stored_value<'a>(
     load: &Expr,
     defs: &BTreeMap<&str, &'a crate::ir::Node>,
     offsets: &BTreeMap<String, Offset>,
 ) -> Option<(&'a Expr, &'a crate::ir::Node)> {
-    let Term::Apply(op, a) = &load.term else {
+    let source = stack_source(load, offsets, &|v| defs.get(v).copied(), &mut 96)?;
+    let store = source.unique_store()?;
+    let Term::Apply(_, args) = &store.expr.term else {
         return None;
     };
-    if op != "load" || offsets.is_empty() {
-        return None;
-    }
-    let Offset::Known(off) = affine(&a[1], offsets, "sp_in") else {
-        return None;
-    };
-    if off >= 0 {
-        return None;
-    }
-    let mut token = &a[0];
-    for _ in 0..32 {
-        let Term::Value(v) = &token.term else {
-            return None;
-        };
-        let &n = defs.get(v.as_str())?;
-        let Term::Apply(op, a) = &n.expr.term else {
-            return None;
-        };
-        if op != "store" {
-            return None;
-        }
-        let Offset::Known(dst) = affine(&a[1], offsets, "sp_in") else {
-            return None;
-        };
-        if off == dst && load.bits == a[2].bits {
-            return Some((&a[2], n));
-        }
-        if i128::from(off) < i128::from(dst) + i128::from(a[2].bits.div_ceil(8))
-            && i128::from(dst) < i128::from(off) + i128::from(load.bits.div_ceil(8))
-        {
-            return None;
-        }
-        token = &a[0];
-    }
-    None
+    Some((&args[2], store))
 }

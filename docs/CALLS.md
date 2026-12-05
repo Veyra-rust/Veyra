@@ -277,4 +277,19 @@ On ARM64 the same call reads `op(y, x)`. On ARM64e the `blraaz` instruction auth
 
 In `signature --json`, `declaration.callback_parameters` records the parameter position, entry register, pointer and subroutine DWARF offsets, and lowered signature. In `ir --json`, a typed indirect call has `target: null`. Its `indirect_target.operand` indexes the runtime target expression separately from the memory and argument operands. The same record identifies the call instruction and any instructions tracing the pointer back to the formal. The ordinary call result and ABI clobbers still appear in SSA. In `decompile --json`, the call line maps back to the transfer, argument shuffles and verified spill or reload instructions.
 
-Recovery covers fixed-arity, register-passed scalar interfaces when the target can be traced to a declared function-pointer parameter. Missing declarations, conflicting origins, function table loads and interfaces requiring unsupported layouts keep their runtime target and unknown signature. Tests compare the recovered IR against native code at both optimization levels using two callback implementations and two argument orders. [Compiler and execution tests](../tests/callback_matrix.py)
+Recovery covers fixed-arity, register-passed scalar interfaces when the target can be traced to a declared function-pointer parameter. Missing declarations, unproven table loads and unsupported interfaces keep their runtime target and unknown signature. Tests compare the recovered IR against native code at both optimization levels using two callback implementations and two argument orders. [Compiler and execution tests](../tests/callback_matrix.py)
+
+### Conditional callback selection
+
+For `choose(flag, a, b, x, y)`, the optimized ARM64e fixture produces the following call and subtraction. The nonzero path supplies `a`. The zero path supplies `b`. Both receive `y` in `d0` and `x` in `d1`, and the subtraction consumes the new `d0`.
+
+```c
+double result_i438_0 = ptrauth_auth_ia(((flag == 0) ? b : a), 0)(y, x);
+double fp_value_i43c_0 = x - result_i438_0;
+```
+
+The addresses depend on the linked binary. ARM64 uses a plain indirect call. With subtraction for `a`, addition for `b`, `x = 9` and `y = 2`, the two paths return 16 and −2 respectively. The tests exercise both the optimized conditional select and the unoptimized private spill written by different CFG predecessors. A separate fixture forces a register phi. [Execution and declaration checks](../tests/callback_matrix.py)
+
+In `ir --json`, `call.indirect_target.selection` identifies the selection instruction, SSA condition and both pointer origins, including each parameter’s DWARF pointer and subroutine offsets. For a branch diamond, `edges` records the join and the true and false predecessors. A join without a verified controlling branch retains its labeled incoming values. The call target address remains null. The renderer uses the authentication key and modifier of the call itself. [A64 conditional select semantics](https://www.scs.stanford.edu/~zyedidia/arm64/csel.html)
+
+The type check follows typedefs and compares scalar parameters and returns, including pointee types. If one alternative lacks evidence or the declarations conflict, `unresolved_callback` records the recovered selection and reason alongside the unknown call effect. Cycles, trace limits or overlapping writes can prevent recovery. A selected void callback still produces an outgoing memory version, which subsequent loads use.

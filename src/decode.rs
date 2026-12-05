@@ -95,6 +95,9 @@ pub struct Instruction {
     pub arm_mode: Option<crate::arm::Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicate: Option<crate::arm::Condition>,
+    /// A64 CSEL condition encoding, independent of instruction predication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select_condition: Option<u8>,
     pub size: u8,
     pub mnemonic: String,
     pub arguments: String,

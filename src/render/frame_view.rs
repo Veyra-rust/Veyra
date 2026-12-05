@@ -48,7 +48,7 @@ fn stack_value(e: &Expr, offsets: &Offsets) -> bool {
 // Accept stack pointers as addresses and return-authentication modifiers.
 // A stack value used as data, an indexed stack address, or an opaque effect
 // could make a saved slot observable through an alias.
-fn safe_expr(e: &Expr, offsets: &Offsets) -> bool {
+pub(super) fn safe_expr(e: &Expr, offsets: &Offsets) -> bool {
     match &e.term {
         Term::Apply(op, a) if matches!(op.as_str(), "load" | "store") => {
             (!stack_value(&a[1], offsets) || offset(&a[1], offsets).is_some())

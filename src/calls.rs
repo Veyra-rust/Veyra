@@ -147,6 +147,8 @@ pub struct ResultLocation {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallbackParameter {
+    #[serde(skip)]
+    pub(crate) types: Option<Vec<CallbackType>>,
     pub position: usize,
     pub entry_register: String,
     pub pointer_die: usize,
@@ -154,14 +156,70 @@ pub struct CallbackParameter {
     pub signature: Prototype,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CallbackType {
+    Void,
+    Scalar(String, String, u64),
+    Derived(&'static str, Box<Self>),
+    Nominal(usize),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallbackArm {
+    pub predecessor: u64,
+    pub value: CallbackBinding,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallbackSelection {
+    pub instruction: u64,
+    pub condition: ir::Expr,
+    pub when_true: CallbackBinding,
+    pub when_false: CallbackBinding,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edges: Option<SelectionEdges>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SelectionEdges {
+    pub join: u64,
+    pub true_predecessor: u64,
+    pub false_predecessor: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CallbackBinding {
+    Unknown {
+        unresolved: ir::Expr,
+    },
+    Parameter {
+        parameter_position: usize,
+        name: String,
+        entry_register: String,
+        pointer_die: usize,
+        subroutine_die: usize,
+    },
+    Selected {
+        selection: Box<CallbackSelection>,
+    },
+    Joined {
+        join: u64,
+        incoming: Vec<CallbackArm>,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallbackOrigin {
     pub instruction: u64,
     pub mnemonic: String,
-    pub parameter_position: usize,
-    pub entry_register: String,
-    pub subroutine_die: usize,
+    #[serde(flatten)]
+    pub binding: CallbackBinding,
     pub definitions: Vec<ir::stack_args::Site>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnresolvedCallback {
+    pub reason: String,
+    #[serde(flatten)]
+    pub origin: CallbackOrigin,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -214,6 +272,7 @@ pub struct PointerLayout {
 }
 #[derive(Default)]
 pub(crate) struct Interfaces {
+    pub unresolved_callbacks: BTreeMap<u64, UnresolvedCallback>,
     pub callback_origins: BTreeMap<u64, CallbackOrigin>,
     pub object_callers: Vec<ir::object_args::Invocation>,
     pub stack_callers: Vec<ir::stack_args::Transfer>,

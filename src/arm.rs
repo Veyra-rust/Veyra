@@ -63,9 +63,12 @@ pub enum Condition {
 impl Condition {
     #[cfg(feature = "legacy-capstone")]
     pub(crate) fn decode(raw: u8) -> Option<Self> {
+        Self::from_encoding(raw.checked_sub(1)?)
+    }
+    pub(crate) fn from_encoding(code: u8) -> Option<Self> {
         use Condition::*;
         [Eq, Ne, Hs, Lo, Mi, Pl, Vs, Vc, Hi, Ls, Ge, Lt, Gt, Le]
-            .get(usize::from(raw.checked_sub(1)?))
+            .get(usize::from(code))
             .copied()
     }
     pub(crate) fn suffix(self) -> &'static str {

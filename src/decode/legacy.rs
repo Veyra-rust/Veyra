@@ -114,6 +114,7 @@ impl Decoder for LegacyDecoder {
             size: r.size,
             arm_mode: None,
             predicate: crate::arm::Condition::decode(r.arm_cc),
+            select_condition: None,
             mnemonic: string(&r.mnemonic),
             arguments: string(&r.arguments),
             operands,
