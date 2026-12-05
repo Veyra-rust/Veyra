@@ -1,6 +1,7 @@
 //! Source types and declarations recorded by linked DWARF compilation units.
 mod hfa;
 mod layout;
+mod stack;
 use crate::{Result, dwarf, image::Image};
 use gimli::{AttributeValue, DebuggingInformationEntry, UnitRef, constants::*};
 use serde::Serialize;
@@ -197,6 +198,7 @@ impl Index {
             (DW_AT_bit_stride, "bit_stride"),
             (DW_AT_bit_offset, "bit_offset"),
             (DW_AT_count, "count"),
+            (DW_AT_alignment, "alignment"),
             (DW_AT_upper_bound, "upper_bound"),
             (DW_AT_lower_bound, "lower_bound"),
             (DW_AT_const_value, "constant"),
@@ -412,6 +414,9 @@ impl Index {
         let mut formals = Vec::new();
         let mut parameters = Vec::new();
         let (mut gpr, mut simd, mut next) = (0usize, 0usize, 0usize);
+        let mut stack_parameters = Vec::new();
+        let mut stack_cursor = Some(0u64);
+        let mut complete = true;
         let mut all_registers = true;
         let mut banks_known = true;
         for (position, child) in children.into_iter().enumerate() {
@@ -421,6 +426,7 @@ impl Index {
             let type_name = id.and_then(|i| self.type_name(i, 0));
             let start = next;
             let mut mapping = "register";
+            let before_stack = stack_parameters.len();
             if let Some(ty) = id.and_then(|i| self.scalar(i)) {
                 let reg = if ty.floating_point {
                     let n = simd;
@@ -478,28 +484,41 @@ impl Index {
                 mapping = "unmapped";
                 next += 1;
                 if let Some(words) = id.and_then(|i| self.composite_gprs(i)) {
+                    if gpr + words > 8 {
+                        mapping = "stack";
+                    }
                     gpr = (gpr + words).min(8);
                 } else {
+                    stack_cursor = None;
                     banks_known = false;
                     simd = 8;
                     gpr = 8;
                 }
             }
+            if mapping == "stack" {
+                if let Some(slots) = id
+                    .and_then(|id| self.stack_formal(id, &mut stack_cursor, start, position, &name))
+                {
+                    next = start + slots.len();
+                    stack_parameters.extend(slots);
+                } else {
+                    stack_cursor = None;
+                }
+            }
             all_registers &= mapping == "register";
+            let mapped = mapping == "register" || stack_parameters.len() > before_stack;
+            complete &= mapped;
             formals.push(crate::calls::Formal {
                 name,
                 type_name,
                 position,
                 first_operand: start,
                 mapping: mapping.into(),
-                operand_count: if mapping == "register" {
-                    next - start
-                } else {
-                    0
-                },
+                operand_count: if mapped { next - start } else { 0 },
             });
         }
         Some(crate::calls::Prototype {
+            stack_parameters,
             result_storage,
             formals,
             result_lanes,
@@ -509,7 +528,7 @@ impl Index {
             name,
             target: pc,
             provenance: "DWARF subprogram entry".into(),
-            complete: all_registers && !unmapped_return,
+            complete: complete && !unmapped_return,
             register_arguments_only: all_registers,
             observed_caller_stack: false,
             parameters,

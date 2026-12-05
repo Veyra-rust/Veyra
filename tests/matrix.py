@@ -16,6 +16,7 @@ import call_matrix
 import field_matrix
 import return_matrix
 import hfa_matrix
+import stack_hfa_matrix
 import indirect_result_matrix
 import fp_call_matrix
 import macho_matrix
@@ -293,6 +294,7 @@ def main():
             return_matrix.verify(vra, args.cc, root)
             fp_call_matrix.verify(vra, args.cc, root)
             hfa_matrix.verify(vra, args.cc, root)
+            stack_hfa_matrix.verify(vra, args.cc, root)
             indirect_result_matrix.verify(vra, args.cc, root)
         a64_memory.verify(vra, args.cc, root)
         vector_matrix.verify(vra, args.cc, root)

@@ -50,15 +50,16 @@ def declarations(vra, image, flags):
     assert five["result_storage"]["byte_size"] == 20 and five["return_type"]["name"] == "Five"
     assert not five["parameters"] and "result_lanes" not in five
     d = declaration("overflow")
-    assert d["formals"][7]["mapping"] == "stack" and d["formals"][8]["operand_count"] == 0
+    assert d["formals"][7]["mapping"] == "stack" and d["formals"][7]["operand_count"] == 2 and d["formals"][8]["operand_count"] == 1
     assert [p["abi_register"] for p in d["parameters"]] == [f"d{i}" for i in range(7)] + ["w0"]
     assert d["return_type"]["name"] == "double" and not d.get("register_arguments_only")
     caller = query(vra, "ir", image, "--function", "call_overflow", *flags)
     call, = [n for b in caller["blocks"] for n in b["nodes"] if n["kind"] == "call"]
     assert call["call"]["formals"] == d["formals"]
     args = call["expr"]["args"][1][1:]
-    assert args[7]["op"] == args[8]["op"] == "unknown"
-    assert args[9]["bits"] == 32 and call["call"]["result_register"] == "d0"
+    assert all(arg["args"][0] == "stack_argument" for arg in args[7:10])
+    assert [p["offset"] for p in d["stack_parameters"]] == [0,8,16]
+    assert args[10]["bits"] == 32 and call["call"]["result_register"] == "d0"
 
 
 def check(vra, image, flags, native):

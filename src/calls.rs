@@ -74,6 +74,8 @@ pub struct Argument {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prototype {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_parameters: Vec<ir::stack_args::Parameter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_storage: Option<crate::ir::result_storage::Storage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -173,6 +175,7 @@ pub struct PointerLayout {
 }
 #[derive(Default)]
 pub(crate) struct Interfaces {
+    pub stack_callers: Vec<ir::stack_args::Transfer>,
     pub storage_reads: Vec<crate::ir::result_storage::CallerRead>,
     pub macho: bool,
     pub fp_caller_uses: Vec<crate::returns::CallerUse>,
@@ -211,27 +214,42 @@ fn direct(image: &Image, i: &Instruction, stubs: &BTreeSet<usize>) -> Option<u64
     Some(target)
 }
 
-fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Option<Prototype> {
-    let signature = &program.signature;
-    if signature.parameters.is_empty()
-        && signature.fp_result_bits.is_none()
-        && signature.result_lanes.is_empty()
-        && program.result_storage.is_none()
-    {
-        return None;
-    }
+pub(crate) fn inferred_register_counts(
+    signature: &crate::types::Signature,
+    abi: &Abi,
+) -> (usize, usize) {
     let bank_start = signature
         .parameters
         .iter()
         .filter_map(|p| abi.args.iter().position(|&r| r == p.register))
         .max()
         .map_or(0, |n| n + 1);
+    let fp = signature
+        .parameters
+        .iter()
+        .filter_map(|p| p.register.strip_prefix('v')?.parse::<usize>().ok())
+        .max()
+        .map_or(0, |i| i + 1);
+    (bank_start, fp)
+}
+
+fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Option<Prototype> {
+    let signature = &program.signature;
+    if signature.parameters.is_empty()
+        && signature.fp_result_bits.is_none()
+        && signature.result_lanes.is_empty()
+        && program.result_storage.is_none()
+        && program.stack_parameters.is_empty()
+    {
+        return None;
+    }
+    let (bank_start, _) = inferred_register_counts(signature, abi);
     let mixed = bank_start != 0
         && signature
             .parameters
             .iter()
             .any(|p| p.register.starts_with('v'));
-    let parameters = signature
+    let parameters: Vec<_> = signature
         .parameters
         .iter()
         .filter_map(|p| {
@@ -255,11 +273,12 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
         })
         .collect();
     Some(Prototype {
+        stack_parameters: program.stack_parameters.clone(),
         result_storage: program.result_storage.clone(),
         formals: vec![],
         result_lanes: program.signature.result_lanes.clone(),
         unmapped_return: false,
-        source_order_unknown: mixed,
+        source_order_unknown: mixed || !program.stack_parameters.is_empty(),
         inferred_fp_result_bits: signature.fp_result_bits,
         name: image
             .name(target)
@@ -507,6 +526,18 @@ impl Recovery<'_> {
                     self.engine.components.lifter.as_ref(),
                     &interfaces,
                 )?;
+                for call in program
+                    .stack_calls
+                    .iter()
+                    .filter(|c| verified.contains(&c.instruction))
+                {
+                    if result.stack_callers.len() >= 128 {
+                        result.caller_diagnostic =
+                            Some("stack argument caller limit reached".into());
+                        break;
+                    }
+                    result.stack_callers.push(call.clone());
+                }
                 for a in program.storage_accesses.iter().filter(|a| {
                     a.kind == "load" && a.call_site.is_some_and(|pc| verified.contains(&pc))
                 }) {
@@ -547,7 +578,7 @@ impl Recovery<'_> {
         let declared = self.declaration(target);
         if declared
             .as_ref()
-            .is_some_and(|d| d.result_storage.is_none())
+            .is_some_and(|d| d.result_storage.is_none() && d.stack_parameters.is_empty())
         {
             self.known.insert(target, declared.clone());
             return Ok(declared);
@@ -575,6 +606,9 @@ impl Recovery<'_> {
             )?;
             if let Some(mut signature) = declared.clone() {
                 signature.result_storage = p.result_storage;
+                signature.observed_caller_stack =
+                    p.stack_parameters.iter().any(|s| !s.reads.is_empty());
+                signature.stack_parameters = p.stack_parameters;
                 Ok(Some(signature))
             } else {
                 Ok(inferred(&self.engine.image, target, &p, &self.abi))

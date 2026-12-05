@@ -81,6 +81,8 @@ fn overlaps(a: u64, an: u64, b: u64, bn: u64) -> bool {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Write {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub value_uncertain: bool,
     pub function: u64,
     pub block: u64,
     pub instruction: u64,
@@ -206,10 +208,10 @@ impl Address {
         }
     }
 }
-struct Analysis<'a> {
+pub(super) struct Analysis<'a> {
     entry: u64,
-    defs: BTreeMap<&'a str, (&'a Node, u64)>,
-    stack: BTreeMap<String, Offset>,
+    pub(super) defs: BTreeMap<&'a str, (&'a Node, u64)>,
+    pub(super) stack: BTreeMap<String, Offset>,
 }
 fn args<'a>(e: &'a Expr, op: &str) -> Option<&'a [Expr]> {
     if let Term::Apply(f, a) = &e.term
@@ -232,6 +234,34 @@ fn step(budget: &mut usize) -> Option<()> {
     Some(())
 }
 impl<'a> Analysis<'a> {
+    pub(super) fn new(entry: u64, blocks: &'a [IrBlock]) -> Self {
+        let defs = blocks
+            .iter()
+            .flat_map(|b| {
+                b.nodes.iter().flat_map(move |n| {
+                    n.dest
+                        .iter()
+                        .chain(&n.outputs)
+                        .map(move |d| (d.as_str(), (n, b.address)))
+                })
+            })
+            .collect();
+        Self {
+            entry,
+            defs,
+            stack: frame::offsets(blocks, "sp_in"),
+        }
+    }
+    pub(super) fn load_evidence(&self, e: &Expr, offset: u64) -> (Reaching, Vec<BytePiece>) {
+        if let Some(a) = args(e, "load").or_else(|| args(e, "stack_argument"))
+            && let Some(token) = value(&a[0])
+            && let Some(addr) = self.address(&a[1], &mut 96)
+        {
+            return self.read_access(token, &addr, offset, u64::from(e.bits.div_ceil(8)));
+        }
+        (Reaching::unknown(), vec![])
+    }
+
     // Unknown SSA values can still identify a base for an exact same-value
     // comparison. Distinct symbolic bases are never assumed disjoint.
     fn address(&self, e: &Expr, budget: &mut usize) -> Option<Address> {
@@ -282,12 +312,22 @@ impl<'a> Analysis<'a> {
         }
     }
     fn spill(&self, a: &[Expr], bits: u16, budget: &mut usize) -> Option<(&'a Expr, &'a Node)> {
+        let (e, n, delta) = self.spill_slice(a, 0, bits, budget)?;
+        (delta == 0 && e.bits == bits).then_some((e, n))
+    }
+    pub(super) fn spill_slice(
+        &self,
+        a: &[Expr],
+        skip: u16,
+        bits: u16,
+        budget: &mut usize,
+    ) -> Option<(&'a Expr, &'a Node, u16)> {
         let Offset::Known(off) = frame::affine(&a[1], &self.stack, "sp_in") else {
             return None;
         };
         let address = Address {
             base: "sp_in".into(),
-            off,
+            off: off.checked_add(i64::from(skip))?,
         };
         let size = u64::from(bits.div_ceil(8));
         if !address.private(size) {
@@ -299,8 +339,10 @@ impl<'a> Analysis<'a> {
             let (n, _) = *self.defs.get(mem)?;
             let store = args(&n.expr, "store")?;
             let dst = self.address(&store[1], budget)?;
-            if dst == address && bits == store[2].bits {
-                return Some((&store[2], n));
+            if let Some(delta) = address.relative(&dst)
+                && delta.checked_add(size)? <= u64::from(store[2].bits / 8)
+            {
+                return Some((&store[2], n, delta.try_into().ok()?));
             }
             if !address.disjoint(size, &dst, u64::from(store[2].bits.div_ceil(8))) {
                 return None;
@@ -337,8 +379,36 @@ impl<'a> Analysis<'a> {
     }
     fn write(&self, n: &Node, block: u64, off: u64, e: &Expr) -> Write {
         let mut pcs = n.sources.iter().copied().collect();
-        let expr = self.expand(e, &mut pcs, &mut 128);
+        let mut expr = self.expand(e, &mut pcs, &mut 128);
+        if let Term::Apply(op, a) = &expr.term
+            && op == "trunc"
+        {
+            let mut selected = &a[0];
+            while let Some(low) = super::fp_abi::low_input(selected, expr.bits) {
+                selected = low;
+            }
+            expr = selected.clone().cast(expr.bits);
+        }
+        let mut value_uncertain = false;
+        expr.walk(&mut |v| match &v.term {
+            Term::Unknown(_) => value_uncertain = true,
+            Term::Apply(op, _) if op == "load" => value_uncertain = true,
+            Term::Value(id)
+                if self.defs.get(id.as_str()).is_some_and(|(n, _)| {
+                    matches!(n.kind.as_str(), "opaque" | "opaque_if" | "call_if")
+                        || (n.kind == "call"
+                            && !n.call.as_ref().is_some_and(|c| {
+                                c.result_ssa.as_ref() == Some(id)
+                                    || c.result_members.iter().any(|m| m.ssa == *id)
+                            }))
+                }) =>
+            {
+                value_uncertain = true
+            }
+            _ => {}
+        });
         Write {
+            value_uncertain,
             function: self.entry,
             block,
             instruction: n.sources[0],
@@ -387,7 +457,7 @@ impl<'a> Analysis<'a> {
         address: &Address,
         offset: u64,
         size: u64,
-    ) -> (Option<Reaching>, Vec<BytePiece>) {
+    ) -> (Reaching, Vec<BytePiece>) {
         let reaching = self.reaching(memory, address, size, offset, &mut 160);
         let mut pieces = Vec::<BytePiece>::new();
         if reaching.unknown && (2..=16).contains(&size) {
@@ -420,7 +490,7 @@ impl<'a> Analysis<'a> {
                 pieces.clear();
             }
         }
-        (Some(reaching), pieces)
+        (reaching, pieces)
     }
     fn reaching(
         &self,
@@ -542,19 +612,7 @@ pub(crate) fn analyze(
     {
         return (None, vec![]);
     }
-    let defs = nodes()
-        .flat_map(|(b, n)| {
-            n.dest
-                .iter()
-                .chain(&n.outputs)
-                .map(move |v| (v.as_str(), (n, b)))
-        })
-        .collect();
-    let analysis = Analysis {
-        entry,
-        defs,
-        stack: frame::offsets(blocks, "sp_in"),
-    };
+    let analysis = Analysis::new(entry, blocks);
     let mut result = declared
         .cloned()
         .unwrap_or_else(|| Storage::new(None, vec![]));
@@ -633,7 +691,8 @@ pub(crate) fn analyze(
                 let (reaching, byte_pieces) = if write {
                     (None, Vec::new())
                 } else {
-                    analysis.read_access(mem, &addr, off, size)
+                    let (r, pieces) = analysis.read_access(mem, &addr, off, size);
+                    (Some(r), pieces)
                 };
                 accesses.push(Access {
                     ir: n.id.clone(),

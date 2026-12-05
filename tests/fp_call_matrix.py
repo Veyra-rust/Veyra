@@ -53,7 +53,7 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000):
             assert a[0] == 0
             x, y = (bits_float(v, width) for v in a[2:])
             return float_bits({"add": lambda: x+y, "sub": lambda: x-y, "mul": lambda: x*y}[operation](), width), a[1]
-        if op == "load":
+        if op in ("load", "stack_argument"):
             return int.from_bytes(bytes(memory[a[1]+i] for i in range(w//8)), "little")
         if op == "store":
             size = args[2]["bits"]//8
@@ -98,8 +98,15 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000):
                 location = c.get("result_location")
                 if location:
                     supplied[location["register"]] = read(inputs[location["operand"]])
-                calls.append((target, supplied))
-                low = execute(programs, target, supplied, calls, memory, sp)
+                stack = {}
+                child_sp = sp
+                for slot in c.get("stack_parameters", []):
+                    expr = inputs[slot["position"]+1]
+                    assert expr["args"][0] == "stack_argument"
+                    child_sp = read(expr["args"][1][1])-slot["offset"]
+                    stack[f'sp+{slot["offset"]}'] = read(expr)
+                calls.append((target, supplied | stack))
+                low = execute(programs, target, supplied, calls, memory, child_sp)
                 for out in n["outputs"]:
                     state[out] = 0 if out.startswith(("fpcr_", "fpsr_", "memory_")) else POISON
                 if location:
@@ -115,6 +122,9 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000):
                         state[dest] = (POISON & ~mask) | (low[reg] & mask)
                     continue
                 assert c["result_ssa"] in n["outputs"]
+                if c["result_register"] in ("w0","x0"):
+                    state[c["result_ssa"]] = low
+                    continue
                 width = 64 if c["result_register"] == "d0" else 32
                 assert c["result_register"] in ("s0", "d0") and c["result_ssa"].startswith("v0_")
                 state[c["result_ssa"]] = POISON >> width << width | low
@@ -200,8 +210,10 @@ def check(vra, image, debug, opt, ref):
             declared = query(vra,"signature",image,"--function","interleaved",*flags)["declaration"]
             assert [a["abi_register"] for a in declared["parameters"]] == ["d0","w0","s1","w1","d2","s3","d4","s5","d6"]
             ninth = query(vra,"ir",image,"--function","ninth_fp",*flags)["declaration"]
-            assert ninth["return_type"]["name"] == "double" and not ninth["complete"]
-            assert len(ninth["parameters"]) == 8 and ninth["formals"][8]["operand_count"] == 0
+            assert ninth["return_type"]["name"] == "double" and ninth["complete"]
+            assert len(ninth["parameters"]) == 8 and ninth["formals"][8]["operand_count"] == 1
+            slot, = ninth["stack_parameters"]
+            assert (slot["name"],slot["offset"],slot["bits"]) == ("stack_arg",0,64)
         other = query(vra,"ir",image,"--function","store_sum",*flags,*extra)
         assert other["return_evidence"]["register"] == "x0" and "fp_result_bits" not in other["signature"]
 

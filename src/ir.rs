@@ -4,6 +4,7 @@ mod a64_memory;
 pub(crate) mod fp_abi;
 mod predication;
 pub mod result_storage;
+pub mod stack_args;
 mod vector;
 use crate::{
     Result,
@@ -97,6 +98,12 @@ pub struct IrBlock {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Program {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_parameters: Vec<stack_args::Parameter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_calls: Vec<stack_args::Transfer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_callers: Vec<stack_args::Transfer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_storage: Option<result_storage::Storage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -960,6 +967,28 @@ fn apply_call_interface(
             operands.push(Expr::unknown("unmapped argument", bits));
         }
     }
+    for slot in &proto.stack_parameters {
+        let idx = 1 + slot.position;
+        operands.resize_with(operands.len().max(idx + 1), || {
+            Expr::unknown("unobserved argument slot", bits)
+        });
+        let address = Expr::op(
+            "add",
+            64,
+            vec![
+                Expr::reg("sp", 64),
+                Expr {
+                    bits: 64,
+                    term: Term::Constant(slot.offset),
+                },
+            ],
+        );
+        operands[idx] = Expr::op(
+            "stack_argument",
+            slot.bits,
+            vec![Expr::reg("memory", 0), address],
+        );
+    }
     let result_location = proto.result_storage.as_ref().map(|_| {
         let index = operands.len();
         operands.push(Expr::reg("x8", 64));
@@ -1338,6 +1367,17 @@ pub(crate) fn lift_with_calls(
             }
         }
     }
+    let (mut stack_parameters, stack_calls) = if interfaces.macho {
+        stack_args::analyze(f.entry, &blocks, interfaces.declaration.as_ref(), &frame)
+    } else {
+        (vec![], vec![])
+    };
+    if interfaces.declaration.is_none() && !stack_parameters.is_empty() {
+        let (gprs, simd) = crate::calls::inferred_register_counts(&signature, &abi);
+        for (i, s) in stack_parameters.iter_mut().enumerate() {
+            s.position = gprs + simd + i;
+        }
+    }
     let declared_storage = interfaces
         .declaration
         .as_ref()
@@ -1448,6 +1488,9 @@ pub(crate) fn lift_with_calls(
         abi.name
     };
     Ok(Program {
+        stack_parameters,
+        stack_calls,
+        stack_callers: interfaces.stack_callers.clone(),
         result_storage,
         storage_accesses,
         return_evidence,

@@ -133,9 +133,9 @@ double spread(Point p) {
 }
 ```
 
-Veyra checks the DWARF member offsets, aggregate size, and base types before assigning one SIMD register per element. It supports one to four float or double elements, including nested structures and fixed-size arrays. Overlapping homogeneous union members share a lane and retain its byte offset when field names are ambiguous. If the complete argument will not fit in the remaining SIMD registers, the whole argument goes on the stack. Later integer arguments can still use free general-purpose registers. Reading these stacked aggregates, mixed aggregate fields in general-purpose registers and variadic interfaces remains outside this analysis. [Arm procedure call standard, sections 6.8–6.9](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#parameter-passing)
+Veyra checks the DWARF member offsets, aggregate size, and base types before assigning one SIMD register per element. It supports one to four float or double elements, including nested structures and fixed-size arrays. Overlapping homogeneous union members share a lane and retain its byte offset when field names are ambiguous. If the complete argument will not fit in the remaining SIMD registers, the whole argument goes on the stack. Later integer arguments can still use free general-purpose registers. Mixed aggregate fields in general-purpose registers and variadic interfaces still have incomplete coverage. [Arm procedure call standard, sections 6.8–6.9](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#parameter-passing)
 
-`signature`, `ir`, and `decompile --json` expose the same `declaration`. Its `formals` list preserves source argument order and records the mapping for each parameter. Its `parameters` list contains the mapped operands, indexed by `position` within the call and by `source_position` within the declaration. A partial mapping retains the declared return type. An IR call exposes each returned register version in `call.result_members`. Each exit in `return_evidence.exits` records the full register, projected value, and defining instruction addresses for each member.
+`signature`, `ir`, and `decompile --json` expose the same `declaration`. Its `formals` list preserves source argument order and records the mapping for each parameter. Its `parameters` list contains register operands and `stack_parameters` contains stack operands, indexed by `position` within the call and by `source_position` within the declaration. A partial mapping retains the declared return type. An IR call exposes each returned register version in `call.result_members`. Each exit in `return_evidence.exits` records the full register, projected value, and defining instruction addresses for each member.
 
 Without a matching declaration, the caller's subtraction establishes a 64-bit use of both post-call registers. The callee reports `d0 = d1_in` and `d1 = d0_in`. The register-use observations carry the call and use addresses. Source field names and grouping remain unknown.
 
@@ -168,4 +168,29 @@ Each load records its instruction, IR ID, byte range and call site. Its `reachin
 
 The caller fixture evaluates `w.first + 2*w.second + 4*w.diff`. Recovered execution and native execution both give 49 for `(11, 3)` and 35 for `(9, 5)`. When the caller replaces `second` with 17, its store becomes the reaching definition of that member. When it replaces just byte 9, `byte_pieces` attributes that byte to the caller and the surrounding bytes to the callee. A conditional write records its defining block and the predecessor edge on which the bytes can remain unwritten. [Separate translation units and execution checks](../tests/indirect_result_matrix.py)
 
-The analysis follows exact private stack spills, constant displacements and address merges that agree. Unknown aliasing, opaque effects or analysis limits can leave a range unresolved. Field names require an unambiguous compatible layout. Byte observations alone establish neither a source aggregate type nor a complete object size. Stack-passed aggregate parameters, nontrivial C++ return conventions and arbitrary calls through function pointers remain outside this recovery.
+The analysis follows exact private stack spills, constant displacements and address merges that agree. Unknown aliasing, opaque effects or analysis limits can leave a range unresolved. Field names require an unambiguous compatible layout. Byte observations alone establish neither a source aggregate type nor a complete object size. Nontrivial C++ return conventions and arbitrary calls through function pointers remain outside this recovery.
+
+## Named stack arguments on ARM64 Mach-O
+
+For the fixture `delta(a, b, c, d, e, f, last, Point p)`, the seven doubles occupy `d0` through `d6`. Passing a two-double `Point` requires two consecutive SIMD registers, so the caller places both doubles in memory. The stack pointer at the call is the stack pointer at callee entry. Veyra uses that address even when the callee moves its stack pointer before the first load. Apple's ABI packs named stack arguments using their size and alignment. [Arm procedure call standard, parameter passing](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#parameter-passing) · [Apple ARM64 calling conventions](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)
+
+| Preceding double arguments | Location of `p.x` | Location of `p.y` |
+| --- | --- | --- |
+| Six | `d6` | `d7` |
+| Seven | `entry_sp + 0` | `entry_sp + 8` |
+| Nine | `entry_sp + 8` | `entry_sp + 16` |
+
+With the matching dSYM, the call ends in `(Point){ .x = x, .y = y }`. The subtraction in the callee reads `p.y - p.x`. In the optimized fixture the caller uses a single `stp` and the callee uses a single `ldp`. Each instruction has two distinct IR definitions. In the unoptimized build, Veyra also follows the private copies between the incoming loads and the subtraction. A separate float fixture places a one-byte argument at offset 0 and a pair of floats at offsets 4 and 8.
+
+To inspect just the left operand, run the following against the fixture's caller. Removing the debug-file option gives the same instruction path using byte ranges alone.
+
+```sh
+vra ir delta.dylib --function invoke_delta --debug-file "$dwarf" --json |
+  jq '.stack_calls[] | .instruction as $call | .members[] | select(.offset == 8) |
+      {call: $call, byte_offset: .offset, bits, stores: .reaching.definitions,
+       loads: [.reads[] | {instruction, ir, uses}]}'
+```
+
+`stack_calls` reports each outgoing call separately. `stack_callers` provides the reverse link for verified direct callers. The call's `stack_argument` operand samples its incoming memory SSA at its own SP plus the member's offset. Each incoming read records its physical width, IR ID and instruction address. A scalar floating-point use records its operand index, byte offset, width and the copies or spills along the way. Indices zero and one are the left and right arithmetic operands. With no declaration, source names and grouping remain unknown.
+
+For a partial overwrite, `byte_pieces` identifies the writers of the affected and surviving bytes. A writer can have a known address and an uncertain value, such as a byte loaded from an external pointer. Veyra uses `value_uncertain` to distinguish those facts. Unknown aliases, unresolved calls and unsupported layouts can prevent a unique attribution. The current named mappings cover ordinary fixed-arity scalars, homogeneous float/double aggregates, and small naturally laid-out scalar structures passed directly after GPR exhaustion. Variadic calls and aggregate arguments passed by an implicit pointer require separate recovery. [Fixtures and numerical checks](../tests/stack_hfa_matrix.py)

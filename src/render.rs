@@ -1,6 +1,7 @@
 mod address;
 mod float_view;
 mod frame_view;
+use crate::ir::stack_args::{OperandUse, Parameter as StackParameter, Transfer as StackTransfer};
 use crate::{
     analysis::{Edge, Function},
     ir::{Expr, Node, Program, Term},
@@ -15,6 +16,12 @@ pub struct Line {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pseudocode {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_parameters: Vec<StackParameter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_calls: Vec<StackTransfer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_callers: Vec<StackTransfer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_storage: Option<crate::ir::result_storage::Storage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -130,7 +137,29 @@ fn target(e: &Edge) -> String {
         },
     )
 }
+fn stack_name_for_argument(slot: &StackParameter) -> Option<String> {
+    let root = slot
+        .name
+        .as_deref()
+        .map(ident)
+        .or_else(|| Some(format!("arg{}", slot.source_position?)))?;
+    if !slot.floating_point
+        && slot.field.is_none()
+        && let Some(off) = slot.member_offset
+    {
+        return Some(format!("bits_at_byte_offset<{}>({root}, {off})", slot.bits));
+    }
+    Some(member_access(
+        &root,
+        slot.field.as_deref(),
+        slot.member_offset,
+        slot.bits,
+    ))
+}
 struct Writer<'a> {
+    stack_calls: BTreeMap<&'a str, &'a StackTransfer>,
+    incoming_loads: BTreeMap<&'a str, &'a StackParameter>,
+    stack_uses: BTreeMap<(&'a str, usize), (&'a StackParameter, &'a OperandUse)>,
     storage_accesses: BTreeMap<&'a str, &'a crate::ir::result_storage::Access>,
     aggregate_type: Option<&'a str>,
     exits: BTreeMap<&'a str, &'a crate::returns::Exit>,
@@ -155,6 +184,31 @@ impl<'nodes> Writer<'nodes> {
             src.extend(n.sources.iter().copied());
             ids.insert(n.id.clone());
             ids.extend(n.origins.iter().cloned());
+            if let Some(call) = self.stack_calls.get(n.id.as_str()) {
+                for m in &call.members {
+                    for w in m
+                        .reaching
+                        .definitions
+                        .iter()
+                        .chain(m.byte_pieces.iter().flat_map(|p| &p.reaching.definitions))
+                    {
+                        if w.function == call.caller {
+                            src.extend(&w.definition_instructions);
+                            ids.insert(w.ir.clone());
+                        }
+                    }
+                }
+            }
+            if n.kind == "numeric_fp" {
+                for idx in 0..2 {
+                    if let Some((_, u)) = self.stack_uses.get(&(n.id.as_str(), idx)) {
+                        for site in &u.path {
+                            src.insert(site.instruction);
+                            ids.insert(site.ir.clone());
+                        }
+                    }
+                }
+            }
         }
         self.lines.push(Line {
             text: format!("{}{text}", "    ".repeat(indent)),
@@ -186,6 +240,10 @@ impl<'nodes> Writer<'nodes> {
                 self.effects.get(v).cloned().unwrap_or_else(|| v.clone())
             }
             Term::Apply(op, args) => {
+                if op == "stack_argument" {
+                    let ptr = self.expr(&args[1], from);
+                    return format!("read_stack_u{}({ptr})", e.bits);
+                }
                 if op == "fp_result"
                     && let Term::Value(v) = &args[0].term
                     && self
@@ -268,6 +326,24 @@ impl<'nodes> Writer<'nodes> {
                 if self.addresses.enabled && matches!(op.as_str(), "load" | "store") {
                     let write = op == "store";
                     let bits = if write { args[2].bits } else { e.bits };
+                    if !write
+                        && let Some(slot) = from
+                            .last()
+                            .and_then(|n| self.incoming_loads.get(n.id.as_str()))
+                        && bits == slot.bits
+                        && self
+                            .addresses
+                            .stack_offset(&args[1])
+                            .and_then(|o| u64::try_from(o).ok())
+                            == Some(slot.offset)
+                        && let Some(name) = stack_name_for_argument(slot)
+                    {
+                        return if slot.floating_point {
+                            format!("bits_of_f{bits}({name})")
+                        } else {
+                            name
+                        };
+                    }
                     if let Some(access) = from
                         .last()
                         .and_then(|n| self.storage_accesses.get(n.id.as_str()))
@@ -507,13 +583,24 @@ impl<'nodes> Writer<'nodes> {
                     };
                     let operator = float_view::operator(op).unwrap();
                     let mut from = vec![n];
-                    let mut operand = |e: &Expr| self.float_value(self.expr(e, &mut from), e.bits);
+                    let mut operand = |idx: usize| {
+                        if let Some((slot, u)) = self.stack_uses.get(&(n.id.as_str(), idx))
+                            && slot.bits == u.bits
+                            && slot.offset == u.stack_offset
+                            && slot.floating_point
+                            && let Some(name) = stack_name_for_argument(slot)
+                        {
+                            return name;
+                        }
+                        let e = &args[idx];
+                        self.float_value(self.expr(e, &mut from), e.bits)
+                    };
                     let text = format!(
                         "{} {} = {} {operator} {};",
                         fp_type(n.expr.bits),
                         self.effects.get(n.dest.as_ref().unwrap()).unwrap(),
-                        operand(&args[0]),
-                        operand(&args[1])
+                        operand(0),
+                        operand(1)
                     );
                     self.line(indent, text, &from);
                 }
@@ -608,6 +695,50 @@ impl<'nodes> Writer<'nodes> {
                                 safe_text(name)
                             );
                         }
+                        if let Some(m) = self
+                            .stack_calls
+                            .get(n.id.as_str())
+                            .and_then(|t| t.members.iter().find(|m| m.parameter.position == pos))
+                        {
+                            let slot = &m.parameter;
+                            if let [w] = m.reaching.definitions.as_slice()
+                                && w.via_calls.is_empty()
+                                && !w.value_uncertain
+                                && !m.reaching.unknown
+                                && !m.reaching.may_be_unwritten
+                                && w.offset == slot.offset
+                                && w.value.bits == slot.bits
+                            {
+                                let mut safe = true;
+                                w.value.walk(&mut |e| {
+                                    if let Term::Apply(op, _) = &e.term {
+                                        safe &= matches!(
+                                            op.as_str(),
+                                            "trunc"
+                                                | "zext"
+                                                | "add"
+                                                | "sub"
+                                                | "shl"
+                                                | "and"
+                                                | "or"
+                                                | "xor"
+                                        );
+                                    }
+                                });
+                                if safe {
+                                    value = self.expr(&w.value, &mut from);
+                                }
+                            }
+                            if slot.floating_point {
+                                value = self.float_value(value, slot.bits);
+                            }
+                            if slot.source_position.is_none() {
+                                value = format!(
+                                    "/* call_sp + {}, {} bits */ {value}",
+                                    slot.offset, slot.bits
+                                );
+                            }
+                        }
                         args.push(value);
                     }
                     if !proto.formals.is_empty() {
@@ -615,7 +746,7 @@ impl<'nodes> Writer<'nodes> {
                             .formals
                             .iter()
                             .map(|f| {
-                                if f.mapping != "register" {
+                                if f.operand_count == 0 {
                                     return format!(
                                         "unknown_argument(/* {} {} */)",
                                         safe_text(f.name.as_deref().unwrap_or("?")),
@@ -633,6 +764,22 @@ impl<'nodes> Writer<'nodes> {
                                     .map(|p| {
                                         initializer(p.field.as_deref(), p.offset, &args[p.position])
                                     })
+                                    .chain(
+                                        proto
+                                            .stack_parameters
+                                            .iter()
+                                            .filter(|s| {
+                                                s.source_position == Some(f.position)
+                                                    && s.member_offset.is_some()
+                                            })
+                                            .map(|s| {
+                                                initializer(
+                                                    s.field.as_deref(),
+                                                    s.member_offset,
+                                                    &args[s.position],
+                                                )
+                                            }),
+                                    )
                                     .collect::<Vec<_>>();
                                 if fields.is_empty() {
                                     args[first].clone()
@@ -695,6 +842,8 @@ impl<'nodes> Writer<'nodes> {
                     };
                     let evidence = if call.tail_transfer {
                         " /* tail transfer */"
+                    } else if proto.source_order_unknown && !proto.stack_parameters.is_empty() {
+                        " /* observed register and stack inputs, source grouping unknown */"
                     } else if proto.source_order_unknown {
                         " /* register arguments, source order unknown */"
                     } else if proto.complete {
@@ -1177,6 +1326,28 @@ impl CLike {
             effects.insert("x8_in".into(), "result_storage".into());
         }
         let mut w = Writer {
+            stack_calls: p.stack_calls.iter().map(|c| (c.ir.as_str(), c)).collect(),
+            incoming_loads: p
+                .stack_parameters
+                .iter()
+                .flat_map(|s| {
+                    s.reads
+                        .iter()
+                        .filter(move |r| r.bits == s.bits && r.offset == s.offset)
+                        .map(move |r| (r.ir.as_str(), s))
+                })
+                .collect(),
+            stack_uses: p
+                .stack_parameters
+                .iter()
+                .flat_map(|s| {
+                    s.reads.iter().flat_map(move |r| {
+                        r.uses
+                            .iter()
+                            .map(move |u| ((u.ir.as_str(), u.operand), (s, u)))
+                    })
+                })
+                .collect(),
             storage_accesses: p
                 .storage_accesses
                 .iter()
@@ -1556,6 +1727,9 @@ impl CLike {
             ));
         }
         Pseudocode {
+            stack_parameters: p.stack_parameters.clone(),
+            stack_calls: p.stack_calls.clone(),
+            stack_callers: p.stack_callers.clone(),
             result_storage: p.result_storage.clone(),
             storage_accesses: p.storage_accesses.clone(),
             declaration: p.declaration.clone(),
