@@ -14,11 +14,11 @@ use std::{
     path::Path,
 };
 const GRAPH: &str = if cfg!(feature = "legacy-capstone") {
-    "cfg-15-legacy"
+    "cfg-16-legacy"
 } else {
-    "cfg-15-opstone"
+    "cfg-16-opstone"
 };
-const IR: &str = "ir-20";
+const IR: &str = "ir-21";
 const INDEX: &str = "index-6";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Found {

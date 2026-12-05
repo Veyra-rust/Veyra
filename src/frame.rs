@@ -192,6 +192,7 @@ impl<'a> StackSource<'a> {
 /// full-width store to this slot. Unknown aliases, calls and overlaps stop a path.
 pub(crate) fn stack_source<'a>(
     load: &Expr,
+    external_stores: &BTreeSet<&str>,
     offsets: &BTreeMap<String, Offset>,
     def: &impl Fn(&str) -> Option<&'a crate::ir::Node>,
     budget: &mut usize,
@@ -209,6 +210,7 @@ pub(crate) fn stack_source<'a>(
     fn reaching<'a>(
         token: &Expr,
         range: (i64, i128, u16),
+        external_stores: &BTreeSet<&str>,
         offsets: &BTreeMap<String, Offset>,
         def: &impl Fn(&str) -> Option<&'a crate::ir::Node>,
         budget: &mut usize,
@@ -227,7 +229,7 @@ pub(crate) fn stack_source<'a>(
         if op == "phi" && n.kind == "phi" && !args.is_empty() && args.len() == n.incoming.len() {
             let arms = args
                 .iter()
-                .map(|arg| reaching(arg, range, offsets, def, budget))
+                .map(|arg| reaching(arg, range, external_stores, offsets, def, budget))
                 .collect::<Option<_>>()?;
             let joined = StackSource::Join(n, arms);
             return Some(match joined.unique_store() {
@@ -240,6 +242,9 @@ pub(crate) fn stack_source<'a>(
         }
         let (off, end, bits) = range;
         let Offset::Known(dst) = affine(&args[1], offsets, "sp_in") else {
+            if external_stores.contains(n.id.as_str()) {
+                return reaching(&args[0], range, external_stores, offsets, def, budget);
+            }
             return None;
         };
         if off == dst && args[2].bits == bits {
@@ -250,9 +255,16 @@ pub(crate) fn stack_source<'a>(
         {
             return None;
         }
-        reaching(&args[0], range, offsets, def, budget)
+        reaching(&args[0], range, external_stores, offsets, def, budget)
     }
-    reaching(&a[0], (off, end, load.bits), offsets, def, budget)
+    reaching(
+        &a[0],
+        (off, end, load.bits),
+        external_stores,
+        offsets,
+        def,
+        budget,
+    )
 }
 
 pub(crate) fn stored_value<'a>(
@@ -260,7 +272,22 @@ pub(crate) fn stored_value<'a>(
     defs: &BTreeMap<&str, &'a crate::ir::Node>,
     offsets: &BTreeMap<String, Offset>,
 ) -> Option<(&'a Expr, &'a crate::ir::Node)> {
-    let source = stack_source(load, offsets, &|v| defs.get(v).copied(), &mut 96)?;
+    stored_value_outside(load, defs, offsets, &BTreeSet::new())
+}
+
+pub(crate) fn stored_value_outside<'a>(
+    load: &Expr,
+    defs: &BTreeMap<&str, &'a crate::ir::Node>,
+    offsets: &BTreeMap<String, Offset>,
+    external_stores: &BTreeSet<&str>,
+) -> Option<(&'a Expr, &'a crate::ir::Node)> {
+    let source = stack_source(
+        load,
+        external_stores,
+        offsets,
+        &|v| defs.get(v).copied(),
+        &mut 96,
+    )?;
     let store = source.unique_store()?;
     let Term::Apply(_, args) = &store.expr.term else {
         return None;

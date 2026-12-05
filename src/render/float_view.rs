@@ -2,7 +2,7 @@ use crate::{
     frame,
     ir::{Expr, Node, Program, Term, fp_abi::low_input},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Lane = (Expr, Vec<u64>, Vec<String>);
 type Rewrites = BTreeMap<(String, u16), Lane>;
@@ -13,6 +13,7 @@ fn projected_lane<'a>(
     defs: &BTreeMap<&str, &'a Node>,
     offsets: &BTreeMap<String, frame::Offset>,
     calls: &BTreeMap<&str, (&Node, i64)>,
+    external_stores: &BTreeSet<&str>,
 ) -> Lane {
     let mut value = input;
     let mut trace = vec![];
@@ -42,30 +43,34 @@ fn projected_lane<'a>(
         }
         if let Some(low) = low_input(&n.expr, bits) {
             if matches!(&low.term, Term::Apply(op,_) if op=="load") {
-                let saved = frame::stored_value(low, defs, offsets).or_else(|| {
-                    let Term::Apply(_, args) = &low.term else {
-                        return None;
-                    };
-                    let Term::Value(token) = &args[0].term else {
-                        return None;
-                    };
-                    let &(call, sp) = calls.get(token.as_str())?;
-                    let frame::Offset::Known(off) = frame::affine(&args[1], offsets, "sp_in")
-                    else {
-                        return None;
-                    };
-                    if off < sp {
-                        return None;
-                    } // The callee can overwrite memory below call SP.
-                    let Term::Apply(_, inputs) = &call.expr.term else {
-                        return None;
-                    };
-                    let before = Expr {
-                        bits: low.bits,
-                        term: Term::Apply("load".into(), vec![inputs[0].clone(), args[1].clone()]),
-                    };
-                    frame::stored_value(&before, defs, offsets)
-                });
+                let saved = frame::stored_value_outside(low, defs, offsets, external_stores)
+                    .or_else(|| {
+                        let Term::Apply(_, args) = &low.term else {
+                            return None;
+                        };
+                        let Term::Value(token) = &args[0].term else {
+                            return None;
+                        };
+                        let &(call, sp) = calls.get(token.as_str())?;
+                        let frame::Offset::Known(off) = frame::affine(&args[1], offsets, "sp_in")
+                        else {
+                            return None;
+                        };
+                        if off < sp {
+                            return None;
+                        } // The callee can overwrite memory below call SP.
+                        let Term::Apply(_, inputs) = &call.expr.term else {
+                            return None;
+                        };
+                        let before = Expr {
+                            bits: low.bits,
+                            term: Term::Apply(
+                                "load".into(),
+                                vec![inputs[0].clone(), args[1].clone()],
+                            ),
+                        };
+                        frame::stored_value_outside(&before, defs, offsets, external_stores)
+                    });
                 let Some((stored, store)) = saved else {
                     break;
                 };
@@ -143,6 +148,7 @@ pub(crate) fn project(p: &mut Program) {
             }
         }
     }
+    let external_stores = crate::ir::object_args::caller_field_stores(&p.object_parameters);
     let mut lanes = BTreeMap::new();
     for n in p.blocks.iter().flat_map(|b| &b.nodes) {
         n.expr.walk(&mut |e| {
@@ -151,9 +157,9 @@ pub(crate) fn project(p: &mut Program) {
                 return;
             }
             if let Term::Value(v) = &a[0].term {
-                lanes
-                    .entry((v.clone(), e.bits))
-                    .or_insert_with(|| projected_lane(&a[0], e.bits, &defs, &offsets, &calls));
+                lanes.entry((v.clone(), e.bits)).or_insert_with(|| {
+                    projected_lane(&a[0], e.bits, &defs, &offsets, &calls, &external_stores)
+                });
             }
         });
     }

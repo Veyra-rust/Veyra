@@ -27,6 +27,8 @@ Veyra can take a compiled function from a file on disk to assembly, a control-fl
 
 ## Verification and distribution
 
+- **Callbacks loaded from typed struct members.** A matching Mach-O dSYM connects a unique full-width member load to its callback signature on ARM64 and ARM64e. An intervening overwrite keeps the original load visible. The tests dispatch different functions from neighboring fields, compare native and recovered results and check the optimized authenticated tail transfer. [Worked example and limits](docs/CALLS.md#callbacks-loaded-from-struct-members)
+
 - **Conditional callback selection.** ARM64 and ARM64e Mach-O analysis follows declared callbacks through `csel`, register joins and private stack spills. Compatible alternatives recover typed calls. Conflicting or incomplete alternatives keep an unknown signature. Execution tests verify both paths of `x - selected(y, x)` and the write observed after a selected void callback. [Worked example and JSON fields](docs/CALLS.md#conditional-callback-selection)
 
 - **Typed ARM64 Mach-O callbacks.** A matching dSYM and a verified target origin recover the arguments and result of a register-passed scalar callback. For `op(y, x) - x`, the ARM64e output retains instruction key A and the zero modifier on `blraaz`. The call graph leaves the address unresolved. Optimized and unoptimized fixtures cover register shuffles, pointer spills, a second callback parameter, and a pointer loaded from an unrelated slot. [Example and coverage](docs/CALLS.md#typed-callbacks-on-arm64-mach-o)

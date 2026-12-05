@@ -107,6 +107,12 @@ impl Index {
                 })
                 .cloned();
             members.push(Member {
+                callback: self
+                    .callback_type(t.offset)
+                    .map(|_| crate::calls::CallbackField {
+                        member_die: member.offset,
+                        pointer_die: t.offset,
+                    }),
                 offset,
                 size,
                 name,

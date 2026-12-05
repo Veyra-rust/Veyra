@@ -6,18 +6,25 @@ use super::{
 use crate::{
     analysis::Function,
     calls::{
-        CallbackArm, CallbackBinding, CallbackOrigin, CallbackParameter, CallbackSelection,
-        Interfaces, Prototype, SelectionEdges,
+        CallbackArm, CallbackBinding, CallbackMemberLoad, CallbackOrigin, CallbackParameter,
+        CallbackSelection, Interfaces, Prototype, SelectionEdges,
     },
     frame::{self, StackSource},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
+
+type MemberLoads = BTreeMap<String, (CallbackMemberLoad, Rc<CallbackParameter>)>;
 
 struct Flow<'a> {
     analysis: Analysis<'a>,
     blocks: BTreeMap<u64, &'a IrBlock>,
     predecessors: BTreeMap<u64, Vec<u64>>,
     parameters: &'a [CallbackParameter],
+    member_loads: MemberLoads,
+    external_stores: BTreeSet<&'a str>,
 }
 
 struct Trace<'a> {
@@ -43,13 +50,7 @@ impl<'a> Trace<'a> {
             .parameters
             .iter()
             .find(|p| p.entry_register == reg)?;
-        if let Some(first) = self.first
-            && first.subroutine_die != param.subroutine_die
-            && !(first.types.is_some() && first.types == param.types)
-        {
-            self.conflicting = true;
-        }
-        self.first.get_or_insert(param);
+        self.accept(param);
         Some(CallbackBinding::Parameter {
             parameter_position: param.position,
             name: param.signature.name.clone(),
@@ -59,6 +60,15 @@ impl<'a> Trace<'a> {
         })
     }
 
+    fn accept(&mut self, param: &'a CallbackParameter) {
+        if let Some(first) = self.first
+            && first.subroutine_die != param.subroutine_die
+            && !(first.types.is_some() && first.types == param.types)
+        {
+            self.conflicting = true;
+        }
+        self.first.get_or_insert(param);
+    }
     fn alternative(&mut self, expr: &Expr) -> CallbackBinding {
         self.pointer(expr).unwrap_or_else(|| {
             self.incomplete = true;
@@ -95,6 +105,20 @@ impl<'a> Trace<'a> {
                     return None;
                 }
                 self.record(n);
+                if let Some((member, param)) = self.flow.member_loads.get(&n.id) {
+                    self.accept(param);
+                    if let Term::Apply(_, args) = &n.expr.term {
+                        address_sites(
+                            &self.flow.analysis,
+                            &args[1],
+                            &mut self.sites,
+                            &mut self.budget,
+                        );
+                    }
+                    return Some(CallbackBinding::Member {
+                        member: Box::new(member.clone()),
+                    });
+                }
                 if let Term::Apply(op, args) = &n.expr.term {
                     if op == "phi" && n.kind == "phi" {
                         if args.len() > self.budget {
@@ -121,6 +145,7 @@ impl<'a> Trace<'a> {
                 address_sites(a, &args[1], &mut self.sites, &mut self.budget);
                 let source = frame::stack_source(
                     expr,
+                    &self.flow.external_stores,
                     &a.stack,
                     &|v| a.defs.get(v).map(|(n, _)| *n),
                     &mut self.budget,
@@ -317,13 +342,176 @@ impl<'a> Trace<'a> {
     }
 }
 
-pub(crate) fn bind(f: &Function, probe: &Program, interfaces: &mut Interfaces) {
+// Only the value produced by the original, full-width load inherits the
+// member's type. Reloading the same effective address is a separate observation.
+fn member_loads(
+    probe: &Program,
+    index: &crate::debug_types::Index,
+    abi: &super::Abi,
+    decl: &Prototype,
+) -> MemberLoads {
+    use super::object_args::{Carrier, Passing};
+    let mut loads = BTreeMap::new();
+    let mut objects = probe
+        .object_parameters
+        .iter()
+        .filter(|p| p.fields.iter().any(|f| f.callback.is_some()))
+        .peekable();
+    if objects.peek().is_none() {
+        return loads;
+    }
+    let nodes: BTreeMap<_, _> = probe
+        .blocks
+        .iter()
+        .flat_map(|b| &b.nodes)
+        .filter(|n| {
+            n.kind == "assign"
+                && n.expr.bits == 64
+                && matches!(&n.expr.term,Term::Apply(op,_) if op=="load")
+        })
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    for obj in objects {
+        let (Passing::ExplicitPointer, Carrier::Register(reg), Some(position)) =
+            (&obj.kind, &obj.carrier, obj.source_position)
+        else {
+            continue;
+        };
+        let Some(object_die) = decl
+            .parameters
+            .iter()
+            .find(|p| p.register == *reg && p.source_position == Some(position))
+            .and_then(|p| p.pointer_die)
+        else {
+            continue;
+        };
+        let volatile_object = index.pointer_layout(object_die).qualifiers.is_volatile;
+        let fields: BTreeMap<_, _> = obj
+            .fields
+            .iter()
+            .filter(|f| f.callback.is_some())
+            .map(|f| (f.offset, f))
+            .collect();
+        let mut signatures = BTreeMap::new();
+        for access in &obj.accesses {
+            if access.kind != "load" || access.size != 8 {
+                continue;
+            }
+            let Some(name) = &access.field else { continue };
+            // object_args supplies a name only for a unique full-width match.
+            let Ok(offset) = u64::try_from(access.offset) else {
+                continue;
+            };
+            let Some(field) = fields
+                .get(&offset)
+                .filter(|m| m.name.as_ref() == Some(name) && m.size == access.size)
+            else {
+                continue;
+            };
+            let (Some(field_die), Some(ty)) = (&field.callback, &field.pointer_type) else {
+                continue;
+            };
+            let Some(param) = signatures
+                .entry(field_die.member_die)
+                .or_insert_with(|| {
+                    index
+                        .member_callback(field_die.pointer_die, position, reg, name.clone(), abi)
+                        .map(Rc::new)
+                })
+                .as_ref()
+            else {
+                continue;
+            };
+            let Some(&n) = nodes.get(access.site.ir.as_str()) else {
+                continue;
+            };
+            let Some(ssa) = &n.dest else { continue };
+            let Term::Apply(_, args) = &n.expr.term else {
+                continue;
+            };
+            let Term::Value(memory) = &args[0].term else {
+                continue;
+            };
+            loads.insert(
+                n.id.clone(),
+                (
+                    CallbackMemberLoad {
+                        object: obj.name.clone().unwrap_or_else(|| format!("arg{position}")),
+                        parameter_position: position,
+                        entry_register: reg.clone(),
+                        object_pointer_die: object_die,
+                        field: name.clone(),
+                        type_name: if field.qualifiers.is_volatile || field.qualifiers.is_const {
+                            // A value snapshot does not inherit the storage qualifiers of its member.
+                            index
+                                .type_name(field_die.pointer_die, 0)
+                                .unwrap_or_else(|| ty.clone())
+                        } else {
+                            ty.clone()
+                        },
+                        member_die: field_die.member_die,
+                        pointer_die: field_die.pointer_die,
+                        subroutine_die: param.subroutine_die,
+                        byte_offset: field.offset,
+                        bytes: field.size,
+                        volatile: field.qualifiers.is_volatile || volatile_object,
+                        load: access.site.clone(),
+                        loaded_ssa: ssa.clone(),
+                        memory_ssa: memory.clone(),
+                    },
+                    Rc::clone(param),
+                ),
+            );
+        }
+    }
+    loads
+}
+
+// A terminal computed jump can forward the caller's return address when a
+// leaf has preserved entry SP, LR and the nonvolatile register banks.
+fn frameless_tail(probe: &Program) -> bool {
+    let [block] = probe.blocks.as_slice() else {
+        return false;
+    };
+    let [edge] = block.edges.as_slice() else {
+        return false;
+    };
+    if edge.local || edge.target.is_some() || edge.kind != "jump" {
+        return false;
+    }
+    block.nodes.iter().all(|n| {
+        if matches!(n.kind.as_str(), "call" | "opaque" | "call_if" | "opaque_if") {
+            return false;
+        }
+        n.dest.iter().chain(&n.outputs).all(|ssa| {
+            let r = ssa.split('_').next().unwrap_or("");
+            !(r == "sp"
+                || r.strip_prefix('x')
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .is_some_and(|n| (18..=30).contains(&n))
+                || r.strip_prefix('v')
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .is_some_and(|n| (8..=15).contains(&n)))
+        })
+    })
+}
+
+pub(crate) fn bind(
+    f: &Function,
+    probe: &Program,
+    interfaces: &mut Interfaces,
+    index: &crate::debug_types::Index,
+    abi: &super::Abi,
+) {
     let Some(decl) = &interfaces.declaration else {
         return;
     };
     let mut analysis = Analysis::new(f.entry, &probe.blocks);
     analysis.result_pointer_known = decl.result_storage.is_some();
+    let tail = frameless_tail(probe);
     let mut flow = Flow {
+        member_loads: member_loads(probe, index, abi, decl),
+        external_stores: super::object_args::caller_field_stores(&probe.object_parameters),
         analysis,
         blocks: probe.blocks.iter().map(|b| (b.address, b)).collect(),
         predecessors: BTreeMap::new(),
@@ -344,21 +532,28 @@ pub(crate) fn bind(f: &Function, probe: &Program, interfaces: &mut Interfaces) {
         .blocks
         .iter()
         .flat_map(|b| &b.nodes)
-        .filter(|n| n.kind == "call" && n.call.is_none())
+        .filter(|n| (n.kind == "call" || (tail && n.kind == "jump")) && n.call.is_none())
     {
-        let Term::Apply(op, parts) = &n.expr.term else {
+        let Some(instruction) = n.sources.first().and_then(|pc| instructions.get(pc)) else {
             continue;
         };
-        if op != "indirect_call" {
+        let target = if n.kind == "jump" && super::a64_auth::target(instruction, &f.arch).is_some()
+        {
+            &n.expr
+        } else if let Term::Apply(op, parts) = &n.expr.term
+            && op == "indirect_call"
+        {
+            &parts[0]
+        } else {
             continue;
-        }
-        let pointer = match &parts[0].term {
+        };
+        let pointer = match &target.term {
             Term::Apply(auth, args)
                 if matches!(auth.as_str(), "ptrauth_auth_ia" | "ptrauth_auth_ib") =>
             {
                 &args[0]
             }
-            _ => &parts[0],
+            _ => target,
         };
         let mut trace = Trace {
             flow: &flow,
@@ -373,12 +568,30 @@ pub(crate) fn bind(f: &Function, probe: &Program, interfaces: &mut Interfaces) {
             continue;
         };
         let Some(param) = trace.first else { continue };
-        let Some(instruction) = n.sources.first().and_then(|pc| instructions.get(pc)) else {
+        if n.kind == "jump"
+            && (!matches!(binding, CallbackBinding::Member { .. })
+                || trace.incomplete
+                || trace.conflicting
+                || decl.result_storage.is_some()
+                || !decl.result_lanes.is_empty()
+                || decl.unmapped_return
+                || !decl
+                    .return_type
+                    .as_ref()
+                    .zip(param.signature.return_type.as_ref())
+                    .is_some_and(|(a, b)| {
+                        (a.bits, a.pointer, a.floating_point)
+                            == (b.bits, b.pointer, b.floating_point)
+                    }))
+        {
             continue;
-        };
+        }
         let pc = instruction.address;
         let mut signature: Prototype = param.signature.clone();
-        if !matches!(binding, CallbackBinding::Parameter { .. }) {
+        if matches!(
+            binding,
+            CallbackBinding::Selected { .. } | CallbackBinding::Joined { .. }
+        ) {
             signature.name = "selected_callback".into()
         }
         let origin = CallbackOrigin {

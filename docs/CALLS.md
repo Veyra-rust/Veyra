@@ -293,3 +293,19 @@ The addresses depend on the linked binary. ARM64 uses a plain indirect call. Wit
 In `ir --json`, `call.indirect_target.selection` identifies the selection instruction, SSA condition and both pointer origins, including each parameter’s DWARF pointer and subroutine offsets. For a branch diamond, `edges` records the join and the true and false predecessors. A join without a verified controlling branch retains its labeled incoming values. The call target address remains null. The renderer uses the authentication key and modifier of the call itself. [A64 conditional select semantics](https://www.scs.stanford.edu/~zyedidia/arm64/csel.html)
 
 The type check follows typedefs and compares scalar parameters and returns, including pointee types. If one alternative lacks evidence or the declarations conflict, `unresolved_callback` records the recovered selection and reason alongside the unknown call effect. Cycles, trace limits or overlapping writes can prevent recovery. A selected void callback still produces an outgoing memory version, which subsequent loads use.
+
+### Callbacks loaded from struct members
+
+For a register-passed `const Ops *ops` with two `Op` fields at byte offsets 8 and 16, a matching dSYM identifies the full eight-byte read at offset 16 as `secondary`. On ARM64 the optimized wrapper reads `ops->secondary(y, x)` and subtracts its returned `d0` from `x`. ARM64e retains the authentication operation around the runtime target. The call address remains unknown.
+
+The overwrite fixture makes the ordering observable. Its optimized ARM64e body is equivalent to the following pseudocode.
+
+```c
+Op saved = ops->secondary;
+ops->secondary = replacement;
+return ptrauth_auth_ia(saved, 0)(y, x);
+```
+
+In `ir --json`, `call.indirect_target.member` identifies the object parameter, member name, byte offset, access width and DWARF offsets for the member, pointer and subroutine type. Its `load`, `loaded_ssa` and `memory_ssa` identify the original instruction, the value it produced and the memory state it read. The enclosing `indirect_target.instruction` and `mnemonic` identify the transfer. The pseudocode can inline a sole nonvolatile load across pure register operations within the same block. Stores, calls, other memory accesses and volatile reads keep a named snapshot at the load site.
+
+Recovery currently covers uniquely identified, full-width members of declared objects passed by pointer in a register, with the same scalar call interfaces supported for callback parameters. A verified private spill can retain the loaded pointer across an exact store to a declared field of a caller-supplied object. Unknown writes and calls interrupt that spill proof. A single-block leaf that preserves SP, LR and the nonvolatile registers can forward a compatible result through a terminal member jump, marked `tail_transfer`. Ambiguous unions, partial pointer reads and missing declarations retain machine-level evidence. [Compiler and numerical regressions](../tests/member_callback_matrix.py)

@@ -187,6 +187,9 @@ pub struct SelectionEdges {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum CallbackBinding {
+    Member {
+        member: Box<CallbackMemberLoad>,
+    },
     Unknown {
         unresolved: ir::Expr,
     },
@@ -204,6 +207,25 @@ pub enum CallbackBinding {
         join: u64,
         incoming: Vec<CallbackArm>,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallbackMemberLoad {
+    pub object: String,
+    pub parameter_position: usize,
+    pub entry_register: String,
+    pub object_pointer_die: usize,
+    pub field: String,
+    pub type_name: String,
+    pub member_die: usize,
+    pub pointer_die: usize,
+    pub subroutine_die: usize,
+    pub byte_offset: u64,
+    pub bytes: u64,
+    pub load: ir::stack_args::Site,
+    pub loaded_ssa: String,
+    pub memory_ssa: String,
+    pub volatile: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -256,7 +278,15 @@ pub struct Qualifiers {
     pub is_volatile: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallbackField {
+    pub member_die: usize,
+    pub pointer_die: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Member {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback: Option<CallbackField>,
     pub offset: u64,
     pub size: u64,
     pub name: Option<String>,
@@ -508,14 +538,15 @@ impl Recovery<'_> {
             sites,
             ..Default::default()
         };
-        if interfaces
-            .declaration
-            .as_ref()
-            .is_some_and(|d| !d.callback_parameters.is_empty())
-            && f.blocks
-                .iter()
-                .flat_map(|b| &b.instructions)
-                .any(|i| ir::a64_auth::call_target(i, &f.arch).is_some())
+        if interfaces.declaration.as_ref().is_some_and(|d| {
+            !d.callback_parameters.is_empty()
+                || d.object_parameters
+                    .iter()
+                    .any(|p| p.fields.iter().any(|f| f.callback.is_some()))
+        }) && f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+            ir::a64_auth::call_target(i, &f.arch).is_some()
+                || ir::a64_auth::target(i, &f.arch).is_some()
+        }) && let Some(index) = self.recorded.as_ref()
         {
             let probe = ir::lift_with_calls(
                 f,
@@ -523,7 +554,7 @@ impl Recovery<'_> {
                 self.engine.components.lifter.as_ref(),
                 &interfaces,
             )?;
-            ir::callbacks::bind(f, &probe, &mut interfaces);
+            ir::callbacks::bind(f, &probe, &mut interfaces, index, &self.abi);
         }
         // A callee containing only register shuffles gives no scalar width.
         // Sample this caller's actual post-call consumers before summarizing

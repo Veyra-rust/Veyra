@@ -1042,14 +1042,19 @@ fn apply_call_interface(
         }
     });
     let indirect_target = callback.and_then(|origin| {
-        let Term::Apply(op, parts) = &n.expr.term else {
-            return None;
+        let target = if tail_transfer {
+            &n.expr
+        } else {
+            let Term::Apply(op, parts) = &n.expr.term else {
+                return None;
+            };
+            if op != "indirect_call" {
+                return None;
+            }
+            parts.first()?
         };
-        if op != "indirect_call" {
-            return None;
-        }
         let operand = operands.len();
-        operands.push(parts.first()?.clone());
+        operands.push(target.clone());
         Some(crate::calls::IndirectTarget {
             operand,
             origin: origin.clone(),

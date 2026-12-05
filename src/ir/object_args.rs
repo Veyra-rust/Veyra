@@ -7,7 +7,7 @@ use super::{
 };
 use crate::calls::{Member, Prototype};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +140,21 @@ fn field_name(p: &Parameter, off: i64, size: u64) -> Option<String> {
     (m.offset == off && m.size == size && overlaps.next().is_none())
         .then(|| m.name.clone())
         .flatten()
+}
+
+/// Exact stores inside a live object supplied by the caller. Such a field
+/// is disjoint from a private spill allocated by this invocation.
+pub(crate) fn caller_field_stores(params: &[Parameter]) -> BTreeSet<&str> {
+    params
+        .iter()
+        .filter(|p| p.kind == Passing::ExplicitPointer && p.source_position.is_some())
+        .flat_map(|p| {
+            p.accesses
+                .iter()
+                .filter(|a| a.kind == "store" && a.field.is_some())
+        })
+        .map(|a| a.site.ir.as_str())
+        .collect()
 }
 
 // Recover only bit-preserving paths. Arithmetic on a fetched word is evidence

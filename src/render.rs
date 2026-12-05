@@ -170,7 +170,80 @@ fn stack_name_for_argument(slot: &StackParameter) -> Option<String> {
         slot.bits,
     ))
 }
+fn member_spelling(m: &crate::calls::CallbackMemberLoad) -> String {
+    format!("{}->{}", ident(&m.object), ident(&m.field))
+}
+fn saved_callback(m: &crate::calls::CallbackMemberLoad) -> String {
+    format!("saved_{}_{}", ident(&m.field), m.load.ir)
+}
+
+// A call can absorb its sole nonvolatile target load across pure register
+// copies. Every other load keeps a named snapshot at its machine instruction.
+fn member_reads<'a>(
+    p: &'a Program,
+    counts: &BTreeMap<String, usize>,
+    inline: &mut BTreeSet<&'a str>,
+) -> BTreeMap<&'a str, &'a crate::calls::CallbackMemberLoad> {
+    use crate::calls::{CallbackBinding, CallbackMemberLoad};
+    fn collect<'a>(b: &'a CallbackBinding, reads: &mut BTreeMap<&'a str, &'a CallbackMemberLoad>) {
+        match b {
+            CallbackBinding::Member { member } => {
+                reads.insert(&member.load.ir, member);
+            }
+            CallbackBinding::Selected { selection } => {
+                collect(&selection.when_true, reads);
+                collect(&selection.when_false, reads);
+            }
+            CallbackBinding::Joined { incoming, .. } => {
+                for a in incoming {
+                    collect(&a.value, reads);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut reads = BTreeMap::new();
+    for block in &p.blocks {
+        let mut pending: Option<&str> = None;
+        for n in &block.nodes {
+            if let Some(call) = &n.call
+                && let Some(t) = &call.indirect_target
+            {
+                collect(&t.origin.binding, &mut reads);
+                if let CallbackBinding::Member { member } = &t.origin.binding
+                    && !member.volatile
+                    && pending == Some(member.loaded_ssa.as_str())
+                    && counts.get(&member.loaded_ssa) == Some(&1)
+                    && let Term::Apply(_, args) = &n.expr.term
+                {
+                    let target = &args[t.operand];
+                    let ptr = match &target.term {
+                        Term::Apply(auth, parts)
+                            if matches!(auth.as_str(), "ptrauth_auth_ia" | "ptrauth_auth_ib") =>
+                        {
+                            &parts[0]
+                        }
+                        _ => target,
+                    };
+                    if matches!(&ptr.term, Term::Value(v) if v == &member.loaded_ssa) {
+                        inline.insert(&member.loaded_ssa);
+                    }
+                }
+            } else if let Some(t) = &n.unresolved_callback {
+                collect(&t.origin.binding, &mut reads);
+            }
+            if n.kind == "assign" && matches!(&n.expr.term,Term::Apply(op,_) if op=="load") {
+                pending = n.dest.as_deref();
+            } else if n.kind != "nop" && (n.kind != "assign" || crate::ir::must_evaluate(&n.expr)) {
+                pending = None;
+            }
+        }
+    }
+    reads
+}
+
 struct Writer<'a> {
+    member_reads: BTreeMap<&'a str, &'a crate::calls::CallbackMemberLoad>,
     object_calls: BTreeMap<&'a str, &'a object_args::Invocation>,
     by_value_fields: BTreeMap<&'a str, (&'a object_args::Parameter, &'a object_args::Access)>,
     stack_copy_pointers: BTreeSet<u64>,
@@ -290,6 +363,13 @@ impl<'nodes> Writer<'nodes> {
         use crate::calls::CallbackBinding;
         match binding {
             CallbackBinding::Unknown { unresolved } => self.expr(unresolved, from),
+            CallbackBinding::Member { member } => {
+                if self.inline.contains(member.loaded_ssa.as_str()) {
+                    member_spelling(member)
+                } else {
+                    saved_callback(member)
+                }
+            }
             CallbackBinding::Parameter { name, .. } => ident(name),
             CallbackBinding::Selected { selection: s } => {
                 let condition = self.expr(&s.condition, from);
@@ -693,6 +773,11 @@ impl<'nodes> Writer<'nodes> {
                 .as_ref()
                 .is_some_and(|s| self.inline.contains(s.as_str()))
             {
+                continue;
+            }
+            if let Some(m) = self.member_reads.get(n.id.as_str()) {
+                let name = crate::debug_types::declarator(&m.type_name, &saved_callback(m));
+                self.line(indent, format!("{name} = {};", member_spelling(m)), &[n]);
                 continue;
             }
             match n.kind.as_str() {
@@ -1583,7 +1668,12 @@ impl CLike {
                 effects.insert(arg.carrier.root(), format!("(&{})", ident(name)));
             }
         }
+        let member_reads = member_reads(p, &counts, &mut inline);
+        for m in member_reads.values() {
+            effects.insert(m.loaded_ssa.clone(), saved_callback(m));
+        }
         let mut w = Writer {
+            member_reads,
             object_calls: p
                 .object_calls
                 .iter()

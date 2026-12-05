@@ -290,7 +290,7 @@ impl Index {
         chain
     }
 
-    fn type_name(&self, id: usize, depth: usize) -> Option<String> {
+    pub(crate) fn type_name(&self, id: usize, depth: usize) -> Option<String> {
         self.type_spelling(id, depth, &mut 128)
     }
 
@@ -394,46 +394,73 @@ impl Index {
             };
             decl.object_parameters
                 .retain(|o| o.source_position != Some(position));
-            if subroutine
-                .attributes
-                .contains_key("nonstandard_calling_convention")
-            {
-                continue;
-            }
-            let (formals, variadic) = self.formals(&[subroutine]);
-            if variadic
-                || subroutine.attributes.get("prototyped") == Some(&Value::Bool(false))
-                || (formals.is_empty()
-                    && subroutine.attributes.get("prototyped") != Some(&Value::Bool(true)))
-            {
-                continue;
-            }
             let name = a.name.clone().unwrap_or_else(|| format!("arg{position}"));
-            let Some(signature) = self.prototype(subroutine.offset, None, name, abi) else {
-                continue;
-            };
-            if signature.complete
-                && signature.register_arguments_only
-                && signature.result_lanes.is_empty()
-                && signature.result_storage.is_none()
-                && !signature
-                    .object_parameters
-                    .iter()
-                    .any(|p| p.kind == crate::ir::object_args::Passing::ByValue)
-                && signature.parameters.iter().all(|p| p.offset.is_none())
+            if let Some(callback) =
+                self.lower_callback(pointer, subroutine, position, &a.register, name, abi)
             {
-                decl.callback_parameters
-                    .push(crate::calls::CallbackParameter {
-                        position,
-                        types: self.callback_types(subroutine),
-                        entry_register: a.register.clone(),
-                        pointer_die: pointer,
-                        subroutine_die: subroutine.offset,
-                        signature,
-                    });
+                decl.callback_parameters.push(callback);
             }
         }
         Some(decl)
+    }
+    pub(crate) fn member_callback(
+        &self,
+        pointer: usize,
+        position: usize,
+        register: &str,
+        name: String,
+        abi: &crate::ir::Abi,
+    ) -> Option<crate::calls::CallbackParameter> {
+        self.lower_callback(
+            pointer,
+            self.callback_type(pointer)?,
+            position,
+            register,
+            name,
+            abi,
+        )
+    }
+    fn lower_callback(
+        &self,
+        pointer: usize,
+        subroutine: &Record,
+        position: usize,
+        register: &str,
+        name: String,
+        abi: &crate::ir::Abi,
+    ) -> Option<crate::calls::CallbackParameter> {
+        if subroutine
+            .attributes
+            .contains_key("nonstandard_calling_convention")
+        {
+            return None;
+        }
+        let (formals, variadic) = self.formals(&[subroutine]);
+        if variadic
+            || subroutine.attributes.get("prototyped") == Some(&Value::Bool(false))
+            || (formals.is_empty()
+                && subroutine.attributes.get("prototyped") != Some(&Value::Bool(true)))
+        {
+            return None;
+        }
+        let signature = self.prototype(subroutine.offset, None, name, abi)?;
+        (signature.complete
+            && signature.register_arguments_only
+            && signature.result_lanes.is_empty()
+            && signature.result_storage.is_none()
+            && !signature
+                .object_parameters
+                .iter()
+                .any(|p| p.kind == crate::ir::object_args::Passing::ByValue)
+            && signature.parameters.iter().all(|p| p.offset.is_none()))
+        .then(|| crate::calls::CallbackParameter {
+            position,
+            types: self.callback_types(subroutine),
+            entry_register: register.into(),
+            pointer_die: pointer,
+            subroutine_die: subroutine.offset,
+            signature,
+        })
     }
     fn callback_types(&self, sub: &Record) -> Option<Vec<crate::calls::CallbackType>> {
         use crate::calls::CallbackType;

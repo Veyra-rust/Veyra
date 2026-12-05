@@ -27,12 +27,14 @@ fn register(name: &str) -> Expr {
 }
 
 pub(crate) fn target(i: &Instruction, arch: &str) -> Option<Expr> {
-    if !arch.starts_with("arm64")
-        || !matches!(i.mnemonic.as_str(), "braa" | "braaz" | "brab" | "brabz")
-    {
+    if !arch.starts_with("arm64") || i.target.is_some() || i.relocation.is_some() || i.modified {
         return None;
     }
-    authenticated_target(i)
+    match (i.mnemonic.as_str(), i.operands.as_slice()) {
+        ("br", [p]) => Some(register(xreg(p)?)),
+        ("braa" | "braaz" | "brab" | "brabz", _) => authenticated_target(i),
+        _ => None,
+    }
 }
 
 pub(crate) fn call_target(i: &Instruction, arch: &str) -> Option<Expr> {
