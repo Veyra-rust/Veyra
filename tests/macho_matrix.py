@@ -165,7 +165,7 @@ def metadata(vra, linker, records, root):
         (("-bundle",), root / "bundle", "Bundle"),
         (("-e", "_alpha"), root / "exe", "Executable"),
     ]:
-        run(linker, "-arch", "arm64", *kwargs, *flags, "-o", out, root / "alpha.o")
+        run(*linker, "-arch", "arm64", *kwargs, *flags, "-o", out, root / "alpha.o")
         filetype = struct.unpack_from("<I", out.read_bytes(), 12)[0]
         assert filetype == {"Dynamic": 6, "Bundle": 8, "Executable": 2}[kind]
         header = query(vra, "info", out)["header"]
@@ -359,9 +359,15 @@ def verify(vra, cc, root):
     records = selection(vra, cc, root)
     byte_order(vra, records, root)
     projects(vra, records, root)
-    linker = shutil.which("ld64.lld") or (shutil.which("ld") if sys.platform == "darwin" else None)
-    if not linker:
-        raise RuntimeError("the linked Mach-O regression fixtures require ld64.lld")
+    if driver := shutil.which("ld64.lld"):
+        linker = [driver]
+    elif driver := shutil.which("lld") or shutil.which("ld.lld"):
+        # Distribution packages can ship LLD without the Mach-O driver symlink.
+        linker = [driver, "-flavor", "darwin"]
+    elif sys.platform == "darwin":
+        linker = ["ld"]
+    else:
+        raise RuntimeError("the linked Mach-O fixtures require LLVM LLD with its Darwin driver")
     lib = metadata(vra, linker, records, root)
     if sys.platform == "darwin":
         apple_tools(vra, root, lib)

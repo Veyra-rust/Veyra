@@ -83,4 +83,4 @@ python3 tests/macho_matrix.py --vra target/debug/vra
 python3 tests/macho_matrix.py --vra target/debug/vra --corevideo /Volumes/owc/REA/CoreVideo
 ```
 
-The first test command generates all its inputs from C, assembly and structural byte fixtures. It requires Clang and a Mach-O linker (LLVM's `ld64.lld` or Apple's `ld`). The Unix CI compiler matrix runs it on Linux and macOS. On macOS it also compares layout with `lipo -detailed_info`, command fields with `otool -l`, and addresses with `nm -arch`. The second test command adds the specific local CoreVideo regression image. [Mach-O fixture suite](../tests/macho_matrix.py)
+The first test command generates all its inputs from C, assembly and structural byte fixtures. It requires Clang and a Mach-O linker (LLVM LLD's Darwin driver or Apple's `ld`). The Unix CI compiler matrix runs it on Linux and macOS. On macOS it also compares layout with `lipo -detailed_info`, command fields with `otool -l`, and addresses with `nm -arch`. The second test command adds the specific local CoreVideo regression image. [Mach-O fixture suite](../tests/macho_matrix.py)
