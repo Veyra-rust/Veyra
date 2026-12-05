@@ -15,13 +15,15 @@ checksum, = folder.glob("*.sha256")
 digest, name = checksum.read_text().strip().split()
 archive = folder / name
 assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
-source = Path(__file__).resolve().parent / "fixtures/sample.c"
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     shutil.unpack_archive(archive, root)
     exe, = root.glob("*/vra.exe" if os.name == "nt" else "*/vra")
     version = subprocess.check_output([exe, "--version"], cwd=root, text=True).strip()
     assert name.startswith("vra-" + version.split()[1] + "-")
+    assert (exe.parent / "PROGRESS.md").is_file()
+    fixtures = exe.parent / "tests/fixtures"
+    source = fixtures / "sample.c"
     sample = root / ("sample.exe" if os.name == "nt" else "sample")
     subprocess.run(["clang", "-O1", str(source), "-o", str(sample)], cwd=root, check=True)
     info = json.loads(subprocess.check_output([exe, "info", sample, "--json"], cwd=root))
@@ -36,5 +38,5 @@ with tempfile.TemporaryDirectory() as temp:
     if os.name != "nt":
         asm = json.loads(subprocess.check_output([exe, "disasm", sample, "--function", "add_three", "--json"], cwd=root))
         assert asm["instructions"][-1]["flow"] == "return"
-    verify_plugin(exe, exe.parent / "include")
+    verify_plugin(exe, exe.parent / "include", fixtures / "metadata_plugin.c")
     print(version, info["header"]["format"], "archive smoke test passed")

@@ -25,8 +25,12 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         stage = Path(temp) / name
         stage.mkdir()
-        for path in [exe, ROOT / "LICENSE", ROOT / "README.md", ROOT / "THIRD_PARTY.md"]:
+        for path in [exe, ROOT / "LICENSE", ROOT / "README.md", ROOT / "PROGRESS.md", ROOT / "THIRD_PARTY.md"]:
             shutil.copy2(path, stage)
+        fixtures = stage / "tests/fixtures"
+        fixtures.mkdir(parents=True)
+        for name_source in ("sample.c", "metadata_plugin.c"):
+            shutil.copy2(ROOT / "tests/fixtures" / name_source, fixtures)
         shutil.copytree(ROOT / "include", stage / "include")
         shutil.copytree(ROOT / "docs", stage / "docs")
         shutil.copytree(ROOT / "licenses", stage / "licenses")

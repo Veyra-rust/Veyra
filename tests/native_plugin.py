@@ -7,8 +7,8 @@ import sys
 import tempfile
 
 
-def verify(executable, include):
-    fixture = Path(__file__).resolve().parent / "fixtures/metadata_plugin.c"
+def verify(executable, include, fixture=None):
+    fixture = Path(fixture).resolve() if fixture else Path(__file__).resolve().parent / "fixtures/metadata_plugin.c"
     exe, include = Path(executable).resolve(), Path(include).resolve()
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)

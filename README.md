@@ -47,9 +47,9 @@ The start is inclusive and the stop is exclusive. JSON includes the instruction 
 | --- | --- |
 | Images | ELF, PE, COFF, thin and universal Mach-O, explicit raw images, checked file and address ranges |
 | Architectures | ARM64, ARM64e, ARM32, Thumb, x86 and x86-64 decoding |
-| Metadata | Headers, mappings, symbols, imports, exports, libraries, relocations, DWARF lines, ELF split DWARF and matching native PDB types and source lines on main, Mach-O commands, chained fixups, pointer authentication fields, selected Swift and Objective-C records |
+| Metadata | Headers, mappings, symbols, imports, exports, libraries, relocations, DWARF lines, ELF split DWARF and matching native PDB types and source lines, Mach-O commands, chained fixups, pointer authentication fields, selected Swift and Objective-C records |
 | Analysis | Recursive and linear decoding, function seeds and direct-call discovery, basic blocks, call and branch references, CFGs, immediate dominators, post-dominators and natural loops |
-| IR and pseudocode | Width-aware scalar operations, register and memory SSA, joins, constant and copy propagation, dead-code elimination, inferred stack slots and ABI parameters, structured conditionals, simple loops and comparison switches |
+| IR and pseudocode | Width-aware scalar operations, register and memory SSA, joins, constant and copy propagation, dead-code elimination, inferred stack slots and ABI parameters, structured conditionals, simple loops and guarded x86/AArch64 switches |
 | Projects | Transactional SQLite storage, SHA-256 identity, versioned caches, annotations and saved navigation |
 | Interface | One-shot queries, JSON, interactive completion, command highlighting, history, filtering, scripts on stdin and parallel function indexing |
 
@@ -67,6 +67,6 @@ cargo bench --locked --bench stages
 python3 benches/commands.py --vra target/release/vra
 ```
 
-The compiler matrix requires Clang with ARM, AArch64 and x86 targets. Full linked checks use `ld.lld` and `lld-link` on PATH. Darwin runs extra native metadata checks. The tests generate their own inputs in temporary directories.
+The Linux matrix also exercises multi-unit packages with `llvm-dwp`. The compiler matrix requires Clang with ARM, AArch64 and x86 targets. Full linked checks use `ld.lld` and `lld-link` on PATH. Darwin runs extra native metadata checks. The tests generate their own inputs in temporary directories.
 
 [CLI reference and sessions](docs/CLI.md) · [Architecture and extensions](docs/ARCHITECTURE.md) · [Benchmark results](docs/PERFORMANCE.md) · [MIT license](LICENSE) · [Third-party attribution](THIRD_PARTY.md)

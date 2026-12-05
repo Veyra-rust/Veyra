@@ -127,7 +127,7 @@ Veyra matches compilation-unit IDs against the executable. A partial package con
 
 ## Load a native metadata command
 
-Available on main after the v0.1.0 tag. Use `--plugin PATH` to load a trusted native extension. Repeat it for additional libraries. The extension command appears in help and in shell command completion when the image is open. Supply paths on the command line or with the shell's `open` command. Plugin paths apply to that invocation and are never read from the binary or saved project.
+Veyra 0.2.0 includes the native metadata interface. Use `--plugin PATH` to load a trusted native extension. Repeat it for additional libraries. The extension command appears in help and in shell command completion when the image is open. Supply paths on the command line or with the shell's `open` command. Plugin paths apply to that invocation and are never read from the binary or saved project.
 
 Build the example on Linux and query any local object file. On macOS use `-dynamiclib` and a `.dylib` filename. Windows accepts a DLL exporting the same C entry point.
 

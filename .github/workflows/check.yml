@@ -81,4 +81,8 @@ jobs:
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           test "$RELEASE_TAG" = "v$version"
-          gh release create "$RELEASE_TAG" dist/* --verify-tag --title "Veyra $version" --generate-notes
+          notes=(--generate-notes)
+          if [[ -f "docs/releases/$RELEASE_TAG.md" ]]; then
+            notes=(--notes-file "docs/releases/$RELEASE_TAG.md")
+          fi
+          gh release create "$RELEASE_TAG" dist/* --verify-tag --title "Veyra $version" "${notes[@]}"
