@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 const GRAPH: &str = "cfg-8";
-const IR: &str = "ir-5";
+const IR: &str = "ir-6";
 const INDEX: &str = "index-3";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Found {

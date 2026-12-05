@@ -363,6 +363,26 @@ fn frame_recovers_entry_relative_stack_slot() {
     );
 }
 #[test]
+fn stack_parameter_candidates_exclude_return_slots_and_overlapping_writes() {
+    // Read the return address, overwrite one byte of the first argument, then
+    // read that argument and the untouched second one.
+    let (dir, _) = raw(
+        &[
+            0x48, 0x8b, 0x04, 0x24, 0xc6, 0x44, 0x24, 9, 0, 0x8b, 0x44, 0x24, 8, 0x8b, 0x44, 0x24,
+            16, 0xc3,
+        ],
+        "x86-64",
+    );
+    let result = cli(&dir.path().join("sample.bin"), "signature", &[]);
+    assert_eq!(
+        result["inferred"]["stack_parameter_candidates"],
+        json!([
+            {"entry_sp_offset": 16, "observed_bits": 32, "evidence": [0x100d]}
+        ])
+    );
+}
+
+#[test]
 fn persistent_project_isolates_content_and_annotations() {
     let (dir, _) = raw(&[0xb8, 7, 0, 0, 0, 0xc3], "x86-64");
     let path = dir.path().join("sample.bin");

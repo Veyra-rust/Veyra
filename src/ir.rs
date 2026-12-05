@@ -1098,8 +1098,8 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
         phis.append(&mut b.nodes);
         b.nodes = phis;
     }
-    let signature = crate::types::signature(&blocks, &abi);
     let frame = crate::frame::recover(&blocks, &f.arch);
+    let signature = crate::types::signature_with_frame(&blocks, &abi, &frame);
     Ok(Program {
         entry: f.entry,
         frame,

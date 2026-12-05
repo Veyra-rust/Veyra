@@ -132,6 +132,32 @@ def verify_stripped_dispatch(vra, cc, linker, root):
     print("stripped switches, tail transfers and damaged tables passed")
 
 
+def verify_stack_parameters(vra, cc, linker, root, windows):
+    targets = [(TARGETS[4][0], 72)] if windows else [
+        (TARGETS[0][0], 24), (TARGETS[1][0], 36),
+        (TARGETS[2][0], 0), (TARGETS[3][0], 16)]
+    obj, image = root / "arg9.o", root / ("arg9.exe" if windows else "arg9")
+    for target, offset in targets:
+        for opt in (0, 2):
+            run(cc, "-target", target, f"-O{opt}", "-g", "-c",
+                ROOT / "tests/fixtures/stack_parameter.c", "-o", obj)
+            if windows:
+                run(linker, "/entry:ninth", "/nodefaultlib", "/subsystem:console", f"/out:{image}", obj)
+            else:
+                run(linker, "-e", "ninth", "-o", image, obj)
+                decl, = inspect(vra, "signature", image)["recorded"]
+                assert len(decl["parameters"]) == 9 and decl["parameters"][-1]["name"] == "last"
+                run(linker, "-s", "-e", "ninth", "-o", image, obj)
+            data = inspect(vra, "signature", image)
+            assert not data["recorded"]
+            slots = data["inferred"]["stack_parameter_candidates"]
+            assert any(s["entry_sp_offset"] == offset and s["observed_bits"] == 32 and s["evidence"]
+                       for s in slots), (target, opt, slots)
+            if windows:
+                assert all(s["entry_sp_offset"] >= 40 for s in slots)
+    print("stripped stack argument evidence passed on " + ", ".join(t for t, _ in targets))
+
+
 def verify_debug_declarations(vra, cc, linker, root):
     obj, out = root / "declarations.o", root / "declarations"
     run(cc, "-target", TARGETS[0][0], "-O1", "-g", "-c", ROOT / "tests/fixtures/declarations.c", "-o", obj)
@@ -254,6 +280,7 @@ def main():
                 print(f"skipped linked fixture for {tool}")
                 continue
             out = root / tool
+            verify_stack_parameters(vra, args.cc, linker, root, tool == "lld-link")
             if tool == "ld.lld":
                 arm_matrix.verify(vra, args.cc, linker, root)
                 verify_stripped_dispatch(vra, args.cc, linker, root)

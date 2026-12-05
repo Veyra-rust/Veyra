@@ -1,5 +1,8 @@
 //! Candidate source parameters inferred from uses of incoming machine values.
-use crate::ir::{Abi, Expr, IrBlock, Term};
+use crate::{
+    frame::Frame,
+    ir::{Abi, Expr, IrBlock, Term},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -10,12 +13,75 @@ pub struct Parameter {
     pub evidence: BTreeSet<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StackParameter {
+    pub entry_sp_offset: i64,
+    pub observed_bits: u16,
+    pub evidence: BTreeSet<u64>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Signature {
     pub parameters: Vec<Parameter>,
+    #[serde(default)]
+    pub stack_parameter_candidates: Vec<StackParameter>,
     pub candidate_result_register: String,
     pub provenance: String,
 }
 pub fn signature(blocks: &[IrBlock], abi: &Abi) -> Signature {
+    let frame = stack_rule(abi)
+        .map(|(arch, _)| crate::frame::recover(blocks, arch))
+        .unwrap_or_default();
+    signature_with_frame(blocks, abi, &frame)
+}
+
+fn stack_rule(abi: &Abi) -> Option<(&'static str, i64)> {
+    Some(match abi.name {
+        "x86 stack ABI (variant unknown)" => ("x86", 4),
+        "Microsoft x64" => ("x86-64", 40),
+        "System V AMD64" => ("x86-64", 8),
+        "AAPCS64 integer registers" => ("arm64", 0),
+        "AAPCS32 integer registers" => ("arm32", 0),
+        _ => return None,
+    })
+}
+
+fn stack_parameters(frame: &Frame, abi: &Abi) -> Vec<StackParameter> {
+    let Some((_, first)) = stack_rule(abi) else {
+        return Vec::new();
+    };
+    // Slots are sorted by entry-relative offset. Merge writes once so a narrow
+    // store anywhere in a wider incoming read excludes that candidate.
+    let end = |offset: i64, bits: u16| i128::from(offset) + i128::from(bits.div_ceil(8));
+    let mut written: Vec<(i128, i128)> = Vec::new();
+    for slot in frame.slots.iter().filter(|s| !s.writes.is_empty()) {
+        let start = i128::from(slot.offset);
+        let stop = end(slot.offset, slot.bits);
+        if let Some(last) = written.last_mut()
+            && last.1 >= start
+        {
+            last.1 = last.1.max(stop);
+        } else {
+            written.push((start, stop));
+        }
+    }
+    frame
+        .slots
+        .iter()
+        .filter(|s| s.offset >= first && !s.reads.is_empty())
+        .filter(|s| {
+            let next = written.partition_point(|&(_, stop)| stop <= i128::from(s.offset));
+            written
+                .get(next)
+                .is_none_or(|&(start, _)| start >= end(s.offset, s.bits))
+        })
+        .map(|s| StackParameter {
+            entry_sp_offset: s.offset,
+            observed_bits: s.bits,
+            evidence: s.reads.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn signature_with_frame(blocks: &[IrBlock], abi: &Abi, frame: &Frame) -> Signature {
     fn visit(
         e: &Expr,
         width: u16,
@@ -61,8 +127,9 @@ pub fn signature(blocks: &[IrBlock], abi: &Abi) -> Signature {
         }
     }
     Signature {
+        stack_parameter_candidates: stack_parameters(frame, abi),
         parameters: abi.args.iter().filter_map(|r| params.remove(*r)).collect(),
         candidate_result_register: abi.ret.into(),
-        provenance: "ABI and incoming register use (inferred)".into(),
+        provenance: "ABI and incoming register or stack use (inferred)".into(),
     }
 }
