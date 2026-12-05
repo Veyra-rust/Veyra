@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+import arm_matrix
 import vector_matrix
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -252,6 +253,7 @@ def main():
                 continue
             out = root / tool
             if tool == "ld.lld":
+                arm_matrix.verify(vra, args.cc, linker, root)
                 verify_stripped_dispatch(vra, args.cc, linker, root)
                 verify_debug_declarations(vra, args.cc, linker, root)
                 run(linker, "-e", "entry", "-o", out, objects[TARGETS[0][0]])

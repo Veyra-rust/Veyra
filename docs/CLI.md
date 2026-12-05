@@ -126,3 +126,5 @@ vra --plugin ./metadata.so image-summary ./sample --json
 ```
 
 [Plugin interface](ARCHITECTURE.md#native-metadata-extensions)
+
+In 32-bit ARM images, instruction rows include `arm_mode` and conditional instructions include `predicate`. A range that reaches an ELF literal pool or conflicting mapping stops with `mapped_data` or `conflicting_mode`; `next_address` identifies the first unconsumed byte. Direct ARM/Thumb call references can carry a `target_mode`. Recursive function lookup can use direct-call evidence for a stripped entry. For a linear range in a raw image, choose the starting instruction set with `--arch arm32` or `--arch thumb`.

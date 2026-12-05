@@ -1,4 +1,5 @@
 //! Bit-vector expressions and effect-aware, register/memory SSA.
+mod predication;
 mod vector;
 use crate::{
     Result,
@@ -353,8 +354,23 @@ impl Lifter for ScalarLifter {
             bits: if arch.contains("64") { 64 } else { 32 },
             abi: *abi,
         };
+        if let Some(cc) = i.predicate {
+            return predication::lift(i, &c, cc);
+        }
+        let m = if matches!(arch, "arm32" | "thumb") {
+            i.arm_opcode()
+        } else {
+            &i.mnemonic
+        };
+        if arch == "thumb"
+            && m.strip_prefix("it").is_some_and(|letters| {
+                letters.len() <= 3 && letters.bytes().all(|b| b == b't' || b == b'e')
+            })
+        {
+            return vec![raw_node(i, 0, "nop", None, Expr::c(0, 0))];
+        }
         vector::lift(i, &c)
-            .or_else(|| scalar(i, &c))
+            .or_else(|| scalar(i, &c, m))
             .unwrap_or_else(|| {
                 let mut n = raw_node(
                     i,
@@ -570,8 +586,7 @@ fn stack_instruction(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
     Some(out)
 }
 
-fn scalar(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
-    let m = i.mnemonic.as_str();
+fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
     let ops = &i.operands;
     if i.relocation.is_none()
         && let Some(nodes) = stack_instruction(i, c)
@@ -859,7 +874,12 @@ fn clobbers(abi: &Abi, r: &str) -> bool {
     }
 }
 fn output(n: &Node, reg: &str, abi: &Abi) -> bool {
-    n.dest.as_deref() == Some(reg) || n.kind == "opaque" || (n.kind == "call" && clobbers(abi, reg))
+    if reg == "arm_predicate" {
+        return n.dest.as_deref() == Some(reg);
+    }
+    n.dest.as_deref() == Some(reg)
+        || matches!(n.kind.as_str(), "opaque" | "opaque_if")
+        || (matches!(n.kind.as_str(), "call" | "call_if") && clobbers(abi, reg))
 }
 pub fn lift(f: &Function, format: &str, lifter: &dyn Lifter) -> Result<Program> {
     lift_with_abi(f, Abi::select(&f.arch, format), lifter)
@@ -894,7 +914,11 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
                     });
                 }
             }
-            for n in lifter.lift(i, &f.arch, &abi) {
+            for n in lifter.lift(
+                i,
+                i.arm_mode.and_then(|m| m.arch()).unwrap_or(&f.arch),
+                &abi,
+            ) {
                 n.expr.walk(&mut |e| {
                     if let Term::Register(s) = &e.term {
                         registers.insert(s.clone(), e.bits);
@@ -1032,7 +1056,7 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
         }
         for n in &mut b.nodes {
             resolve(&mut n.expr, &state);
-            if matches!(n.kind.as_str(), "opaque" | "call") {
+            if matches!(n.kind.as_str(), "opaque" | "opaque_if" | "call" | "call_if") {
                 // Explicit state snapshot and fresh definitions prevent propagation across unknown effects.
                 let inputs = registers
                     .iter()
@@ -1041,7 +1065,12 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
                         term: Term::Value(state[r].clone()),
                     })
                     .collect();
-                n.expr = Expr::op("machine_state", 0, inputs);
+                let before = Expr::op("machine_state", 0, inputs);
+                n.expr = if matches!(n.kind.as_str(), "opaque_if" | "call_if") {
+                    Expr::op("guarded_effect", 0, vec![n.expr.clone(), before])
+                } else {
+                    before
+                };
                 for r in registers.keys() {
                     if !output(n, r, &abi) {
                         continue;
@@ -1113,10 +1142,10 @@ fn compare_flags(condition: &str, flags: &Expr) -> Option<bool> {
     Some(match condition {
         "cc_eq" => a == b,
         "cc_ne" => a != b,
-        "cc_ult" => a < b,
-        "cc_ule" => a <= b,
-        "cc_ugt" => a > b,
-        "cc_uge" => a >= b,
+        "cc_arm_lo" | "cc_ult" => a < b,
+        "cc_arm_ls" | "cc_ule" => a <= b,
+        "cc_arm_hi" | "cc_ugt" => a > b,
+        "cc_arm_hs" | "cc_uge" => a >= b,
         "cc_slt" => negative != overflow,
         "cc_sle" => a == b || negative != overflow,
         "cc_sgt" => a != b && negative == overflow,
@@ -1172,6 +1201,9 @@ impl Pass for Simplify {
                     let shift = 64 - x.bits;
                     Expr::c((((v << shift) as i64) >> shift) as u64, e.bits)
                 }),
+                ("when", [cond, yes, no]) => {
+                    constant(cond).map(|v| if v == 0 { no.clone() } else { yes.clone() })
+                }
                 ("select", [cond, yes, no]) if !has_load(yes) && !has_load(no) => {
                     constant(cond).map(|v| if v == 0 { no.clone() } else { yes.clone() })
                 }

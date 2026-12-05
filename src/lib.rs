@@ -21,6 +21,7 @@ pub fn bounded(n: usize) -> Result<()> {
     }
 }
 pub mod analysis;
+pub mod arm;
 pub mod cli;
 pub mod decode;
 pub mod engine;

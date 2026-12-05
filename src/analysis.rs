@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    decode::{self, Arg, Capstone, Decoder, Flow, Instruction},
+    decode::{self, Arg, Decoder, Flow, Instruction},
     graph,
     image::Image,
 };
@@ -37,6 +37,8 @@ pub struct Reference {
     pub to: Option<u64>,
     pub kind: String,
     pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mode: Option<crate::arm::Mode>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Function {
@@ -51,14 +53,24 @@ fn successors(i: &Instruction) -> Vec<(&'static str, Option<u64>)> {
     match i.flow {
         Flow::Next | Flow::Call => vec![("fallthrough", Some(i.end()))],
         Flow::Jump => vec![("jump", i.target)],
-        Flow::Conditional => vec![("taken", i.target), ("fallthrough", Some(i.end()))],
+        Flow::Conditional => vec![
+            (
+                if i.conditional_return() {
+                    "return"
+                } else {
+                    "taken"
+                },
+                i.target,
+            ),
+            ("fallthrough", Some(i.end())),
+        ],
         _ => vec![],
     }
 }
 pub fn analyze(image: &Image, entry: u64, limit: usize) -> Result<Function> {
     let arch = decode::architecture(image, entry);
-    let mut decoder = Capstone::new(arch, image.header.big_endian)?;
-    traverse(&mut decoder, image, entry, limit, arch)
+    let mut decoder = decode::native_for_image(image, entry)?;
+    traverse(decoder.as_mut(), image, entry, limit, arch)
 }
 pub fn traverse(
     d: &mut dyn Decoder,
@@ -94,16 +106,29 @@ pub fn traverse(
                 !local(t) && image.starts.contains_key(&t) && image.code(t).is_some()
             })
     };
-    let mut pending = VecDeque::from([entry]);
+    let mut pending = VecDeque::from([(
+        entry,
+        match arch {
+            "arm32" => Some(crate::arm::Mode::Arm),
+            "thumb" => Some(crate::arm::Mode::Thumb),
+            _ => None,
+        },
+    )]);
     let mut leaders = BTreeSet::from([entry]);
     let mut code: BTreeMap<u64, Instruction> = BTreeMap::new();
     let mut refs = vec![];
     let mut tables = BTreeMap::new();
     let mut table_budget = limit;
     let mut diagnostics = BTreeSet::new();
-    'walk: while let Some(mut pc) = pending.pop_front() {
+    'walk: while let Some((mut pc, mut expected)) = pending.pop_front() {
         loop {
             checkpoint()?;
+            if let Some(old) = code.get(&pc)
+                && expected.is_some()
+                && old.arm_mode != expected
+            {
+                diagnostics.insert(format!("conflicting instruction-set states at {pc:#x}"));
+            }
             if !local(pc) || code.contains_key(&pc) {
                 break;
             }
@@ -119,6 +144,17 @@ pub fn traverse(
                 diagnostics.insert(format!("edge into an instruction at {pc:#x}"));
                 break;
             }
+            if let (Some(mode), Some(region)) = (expected, image.arm_region(pc))
+                && (region.mapping || region.start == pc)
+                && region.mode != mode
+            {
+                diagnostics.insert(format!(
+                    "incoming {mode:?} state conflicts with {:?} at {pc:#x}",
+                    region.mode
+                ));
+                break;
+            }
+            d.arm_mode_at(expected);
             let Some(i) = decode::at(d, image, pc) else {
                 diagnostics.insert(format!("undecodable at {pc:#x}"));
                 break;
@@ -135,19 +171,23 @@ pub fn traverse(
                 diagnostics.insert(format!("overlapping instruction or boundary at {pc:#x}"));
                 break;
             }
-            if matches!(i.flow, Flow::Jump | Flow::Conditional) && i.target.is_none() {
+            if matches!(i.flow, Flow::Jump | Flow::Conditional)
+                && i.target.is_none()
+                && !i.conditional_return()
+            {
                 if let Some(table) =
                     crate::jump_table::recover(image, &code, &i, entry..end, table_budget)
                 {
                     table_budget -= table.targets.len();
                     for target in table.targets.iter().copied().collect::<BTreeSet<_>>() {
                         if leaders.insert(target) {
-                            pending.push_back(target);
+                            pending.push_back((target, None));
                         }
                         refs.push(Reference {
                             from: pc,
                             to: Some(target),
                             kind: "jump_table_candidate".into(),
+                            target_mode: None,
                             symbol: None,
                         });
                     }
@@ -160,7 +200,9 @@ pub fn traverse(
                     diagnostics.insert(format!("unresolved branch at {pc:#x}"));
                 }
             }
-            if matches!(i.flow, Flow::Jump | Flow::Call | Flow::Conditional) {
+            if matches!(i.flow, Flow::Jump | Flow::Call | Flow::Conditional)
+                && !i.conditional_return()
+            {
                 refs.push(Reference {
                     from: pc,
                     to: i.target,
@@ -172,6 +214,7 @@ pub fn traverse(
                         "branch"
                     }
                     .into(),
+                    target_mode: i.target_mode(),
                     symbol: i
                         .relocation
                         .clone()
@@ -187,6 +230,7 @@ pub fn traverse(
                     from: pc,
                     to: Some(*value as u64),
                     kind: if i.mnemonic == "adrp" { "page" } else { "data" }.into(),
+                    target_mode: None,
                     symbol: None,
                 });
             }
@@ -207,6 +251,7 @@ pub fn traverse(
                         from: pc,
                         to: i.end().checked_add_signed(*displacement),
                         kind: "data".into(),
+                        target_mode: None,
                         symbol: None,
                     })
                 }
@@ -216,20 +261,29 @@ pub fn traverse(
                     from: pc,
                     to: None,
                     kind: "relocation".into(),
+                    target_mode: None,
                     symbol: i.relocation.clone(),
                 });
             }
             let simple = matches!(i.flow, Flow::Call | Flow::Next);
             let after = i.end();
             if !simple {
-                for (_, to) in successors(&i) {
+                for (kind, to) in successors(&i) {
                     if let Some(a) = to.filter(|&a| local(a))
                         && leaders.insert(a)
                     {
-                        pending.push_back(a)
+                        pending.push_back((
+                            a,
+                            if kind == "fallthrough" {
+                                i.arm_mode
+                            } else {
+                                i.target_mode()
+                            },
+                        ))
                     }
                 }
             }
+            expected = i.arm_mode;
             code.insert(pc, i);
             if !simple {
                 break;
@@ -240,7 +294,10 @@ pub fn traverse(
     if code.is_empty() {
         return Err(format!("no decodable instruction at {entry:#x}").into());
     }
-    let addresses = code.keys().copied().collect::<BTreeSet<_>>();
+    let modes = code
+        .iter()
+        .map(|(&a, i)| (a, i.arm_mode))
+        .collect::<BTreeMap<_, _>>();
     if !tables.is_empty() {
         let entries: BTreeSet<_> = code
             .values()
@@ -286,7 +343,16 @@ pub fn traverse(
                 }
                 .into(),
                 target,
-                local: target.is_some_and(|a| addresses.contains(&a)),
+                local: target.is_some_and(|a| {
+                    modes.get(&a).is_some_and(|&actual| {
+                        actual
+                            == if kind == "fallthrough" {
+                                last.arm_mode
+                            } else {
+                                last.target_mode()
+                            }
+                    })
+                }),
             })
             .collect();
         if let Some(table) = tables.remove(&last.address) {
@@ -294,7 +360,7 @@ pub fn traverse(
                 b.edges.push(Edge {
                     kind: "jump_table_candidate".into(),
                     target: Some(target),
-                    local: addresses.contains(&target),
+                    local: modes.contains_key(&target),
                 });
             }
             b.jump_table = Some(table);
@@ -312,11 +378,8 @@ pub fn traverse(
     })
 }
 pub fn linear(image: &Image, address: u64, limit: usize) -> Result<Vec<Instruction>> {
-    let mut d = Capstone::new(
-        decode::architecture(image, address),
-        image.header.big_endian,
-    )?;
-    linear_with(&mut d, image, address, limit)
+    let mut d = decode::native_for_image(image, address)?;
+    linear_with(d.as_mut(), image, address, limit)
 }
 pub fn linear_with(
     d: &mut dyn Decoder,
@@ -334,6 +397,8 @@ pub enum LinearStop {
     SectionEnd,
     InstructionLimit,
     Undecodable,
+    MappedData,
+    ConflictingMode,
 }
 
 pub struct LinearScan {
@@ -358,6 +423,7 @@ pub fn linear_range(
         Some(end) => (end - address).min(code.len() as u64) as usize,
         None => code.len(),
     };
+    d.arm_mode_at(None);
     let mut bytes = &code[..length];
     let mut pc = address;
     let mut out = vec![];
@@ -374,7 +440,11 @@ pub fn linear_range(
         }
         checkpoint()?;
         let Some(i) = decode::from_bytes(d, image, pc, bytes) else {
-            break LinearStop::Undecodable;
+            break match image.arm_region(pc).map(|r| r.mode) {
+                Some(crate::arm::Mode::Data) => LinearStop::MappedData,
+                Some(crate::arm::Mode::Conflict) => LinearStop::ConflictingMode,
+                _ => LinearStop::Undecodable,
+            };
         };
         bytes = &bytes[usize::from(i.size)..];
         pc = i.end();

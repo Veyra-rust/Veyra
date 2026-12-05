@@ -48,6 +48,9 @@ fn safe_text(s: &str) -> String {
     s.escape_default().to_string().replace("*/", "* /")
 }
 fn target(e: &Edge) -> String {
+    if e.kind == "return" {
+        return "return unknown_return_value()".into();
+    }
     e.target.map_or_else(
         || "unresolved_branch()".into(),
         |a| {
@@ -69,7 +72,7 @@ struct Writer<'a> {
     effects: BTreeMap<String, String>,
     slots: BTreeMap<(String, bool), String>,
 }
-impl Writer<'_> {
+impl<'nodes> Writer<'nodes> {
     fn line(&mut self, indent: usize, text: String, from: &[&Node]) {
         let mut src = BTreeSet::new();
         let mut ids = BTreeSet::new();
@@ -84,7 +87,10 @@ impl Writer<'_> {
             ir: ids.into_iter().collect(),
         });
     }
-    fn expr<'a>(&'a self, e: &Expr, from: &mut Vec<&'a Node>) -> String {
+    fn expr<'a>(&self, e: &Expr, from: &mut Vec<&'a Node>) -> String
+    where
+        'nodes: 'a,
+    {
         match &e.term {
             Term::Constant(v) => {
                 if *v <= 999 {
@@ -118,10 +124,10 @@ impl Writer<'_> {
                     let cmp = match cond {
                         "eq" => Some("=="),
                         "ne" => Some("!="),
-                        "slt" | "ult" => Some("<"),
-                        "sle" | "ule" => Some("<="),
-                        "sgt" | "ugt" => Some(">"),
-                        "sge" | "uge" => Some(">="),
+                        "slt" | "ult" | "arm_lo" => Some("<"),
+                        "sle" | "ule" | "arm_ls" => Some("<="),
+                        "sgt" | "ugt" | "arm_hi" => Some(">"),
+                        "sge" | "uge" | "arm_hs" => Some(">="),
                         _ => None,
                     };
                     if let Some(cmp) = cmp {
@@ -151,6 +157,13 @@ impl Writer<'_> {
                     return format!("({} {bin} {})", a[0], a[1]);
                 }
                 match (op.as_str(), a.as_slice()) {
+                    ("when", [cond, executed, _]) if matches!(args[1].term,Term::Apply(ref op, _) if op=="store") =>
+                    {
+                        format!("if ({cond}) {{ {executed}; }}")
+                    }
+                    ("when", [cond, executed, skipped]) => {
+                        format!("({cond} ? {executed} : {skipped})")
+                    }
                     ("trunc" | "zext", [v]) => format!("({}){v}", ty(e.bits)),
                     ("load", [_, ptr]) => from
                         .first()
@@ -217,6 +230,27 @@ impl Writer<'_> {
                 }
                 "return" => self.emit(indent, n, "return ", "; /* inferred return register */"),
                 "store" => self.emit(indent, n, "", ";"),
+                "opaque_if" | "call_if" => {
+                    if let Term::Apply(_, inputs) = &n.expr.term {
+                        let mut from = vec![n];
+                        let cond = self.expr(&inputs[0], &mut from);
+                        let before = self.expr(&inputs[1], &mut from);
+                        let action = if n.kind == "call_if" {
+                            "call_unknown_signature"
+                        } else {
+                            "opaque"
+                        };
+                        let text = safe_text(n.text.as_deref().unwrap_or(""));
+                        self.line(
+                            indent,
+                            format!(
+                                "state after_{} = ({cond} ? {action}({text:?}) : {before});",
+                                n.id
+                            ),
+                            &from,
+                        );
+                    }
+                }
                 "opaque" => self.line(
                     indent,
                     format!(

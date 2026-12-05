@@ -132,7 +132,6 @@ static void operands(rea_decoder *d, rea_instruction *o) {
       p->access = a.access;
       p->modified = a.shift.type || a.subtracted;
       o->modified |= x->writeback ||
-                     (x->cc != ARM_CC_INVALID && x->cc != ARM_CC_AL) ||
                      x->op_count > 8;
       if (a.type == ARM_OP_REG) {
         p->kind = REA_REG;
@@ -166,6 +165,8 @@ int rea_decode(rea_decoder *d, const uint8_t *bytes, size_t len,
   snprintf(o->mnemonic, sizeof(o->mnemonic), "%s", i->mnemonic);
   snprintf(o->arguments, sizeof(o->arguments), "%s", i->op_str);
   operands(d, o);
+  if (d->arch == CS_ARCH_ARM && i->id != ARM_INS_IT)
+    o->arm_cc = (uint8_t)i->detail->arm.cc;
   if (d->arch == CS_ARCH_X86) {
     for (unsigned j = 0; j < i->detail->regs_write_count; j++)
       if (i->detail->regs_write[j] == X86_REG_EFLAGS)
@@ -208,6 +209,9 @@ int rea_decode(rea_decoder *d, const uint8_t *bytes, size_t len,
                                                                   : REA_COND;
     }
   }
+  if (d->arch == CS_ARCH_ARM && o->arm_cc != ARM_CC_INVALID &&
+      o->arm_cc != ARM_CC_AL && (o->flow == REA_RETURN || o->flow == REA_STOP))
+    o->flow = REA_COND;
   if (d->arch == CS_ARCH_X86 &&
       (i->id == X86_INS_LOOP || i->id == X86_INS_LOOPE ||
        i->id == X86_INS_LOOPNE))

@@ -67,6 +67,8 @@ pub struct Relocation {
 #[derive(Serialize, Deserialize)]
 pub struct Layout {
     pub header: Header,
+    pub code_big_endian: bool,
+    pub arm_regions: Vec<crate::arm::Region>,
     pub sections: Vec<Section>,
     pub symbols: Vec<Symbol>,
     pub starts: BTreeMap<u64, String>,
@@ -178,6 +180,8 @@ impl Image {
             flags: String::new(),
             debug: false,
         };
+        let mut markers = crate::arm::Markers::default();
+        let mut code_big_endian = false;
         let mut sections = vec![];
         let mut symbols = vec![];
         let mut starts = BTreeMap::new();
@@ -240,6 +244,9 @@ impl Image {
             header.kind = format!("{:?}", f.kind());
             header.bits = if f.is_64() { 64 } else { 32 };
             header.big_endian = !f.is_little_endian();
+            code_big_endian = header.big_endian
+                && !(f.architecture() == Architecture::Arm
+                    && matches!(f.flags(), object::FileFlags::Elf{e_flags,..} if e_flags.0 & object::elf::EF_ARM_BE8.0 != 0));
             header.debug = f.has_debug_symbols();
             header.flags = format!("{:?}", f.flags());
             let synthetic = f.kind() == object::ObjectKind::Relocatable;
@@ -344,8 +351,38 @@ impl Image {
                 }) {
                     starts.entry(a).or_insert_with(|| "symbol".into());
                 }
-                symbols.push(Symbol{name,address,size:s.size(),kind:format!("{:?}",s.kind()),scope:format!("{:?}",s.scope()),undefined:s.is_undefined(),
-                    thumb:f.architecture()==Architecture::Arm && (s.address()&1==1 || matches!(s.flags(),object::SymbolFlags::MachO{n_desc,..} if n_desc.0 & 8 !=0))});
+                let thumb = f.architecture() == Architecture::Arm
+                    && (s.address() & 1 == 1
+                        || matches!(s.flags(),object::SymbolFlags::MachO{n_desc,..} if n_desc.0 & 8 !=0));
+                if f.architecture() == Architecture::Arm
+                    && let (Some(a), Some(section)) = (address, s.section_index())
+                {
+                    use crate::arm::Mode;
+                    if f.format() == object::BinaryFormat::Elf
+                        && s.is_local()
+                        && s.size() == 0
+                        && s.kind() == object::SymbolKind::Unknown
+                        && let Some(kind) = Mode::mapping(&name)
+                    {
+                        markers.put(section.0, a, kind, true);
+                    } else if s.kind() == object::SymbolKind::Text {
+                        markers.put(
+                            section.0,
+                            a,
+                            if thumb { Mode::Thumb } else { Mode::Arm },
+                            false,
+                        );
+                    }
+                }
+                symbols.push(Symbol {
+                    name,
+                    address,
+                    size: s.size(),
+                    kind: format!("{:?}", s.kind()),
+                    scope: format!("{:?}", s.scope()),
+                    undefined: s.is_undefined(),
+                    thumb,
+                });
             }
             if !synthetic
                 && let Err(e) = crate::discovery::linked(&f, &sections, &mut starts, &mut symbols)
@@ -390,6 +427,19 @@ impl Image {
             } else {
                 Some(f.entry()).filter(|&a| a != 0)
             };
+            if f.architecture() == Architecture::Arm
+                && let Some(entry) = header.entry
+            {
+                let a = entry & !1;
+                if entry & 1 != 0
+                    && let Some(section) = sections.iter().find(|s| {
+                        s.executable && a.checked_sub(s.address).is_some_and(|off| off < s.size)
+                    })
+                {
+                    markers.put(section.index, a, crate::arm::Mode::Thumb, false);
+                }
+                header.entry = Some(a);
+            }
             macro_rules! mach {
                 ($m:expr) => {{
                     let m = $m;
@@ -435,6 +485,8 @@ impl Image {
         let mut image = Self::from_layout(
             Layout {
                 header,
+                code_big_endian,
+                arm_regions: markers.regions(&sections),
                 sections,
                 symbols,
                 starts,
@@ -481,6 +533,21 @@ impl Image {
             if a.address + a.size.min(a.file_size) > layout.sections[pair[1]].address {
                 return Err("overlapping executable mappings".into());
             }
+        }
+        let mut prior_end = 0;
+        for region in &layout.arm_regions {
+            let section = code_sections
+                .partition_point(|&i| layout.sections[i].address <= region.start)
+                .checked_sub(1)
+                .map(|i| &layout.sections[code_sections[i]])
+                .ok_or("invalid ARM mapping start")?;
+            if region.start < prior_end
+                || region.start >= region.end
+                || region.end > section.address + section.size.min(section.file_size)
+            {
+                return Err("invalid ARM mapping interval".into());
+            }
+            prior_end = region.end;
         }
         Ok(Self {
             layout,

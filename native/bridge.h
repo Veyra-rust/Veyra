@@ -17,7 +17,7 @@ typedef struct {
 } rea_operand;
 typedef struct {
   uint64_t address, target;
-  uint8_t size, flow, has_target, count, modified, flags_written, writeback;
+  uint8_t size, flow, has_target, count, modified, flags_written, writeback, arm_cc;
   char mnemonic[40], arguments[192];
   rea_operand operands[8];
 } rea_instruction;

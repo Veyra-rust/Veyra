@@ -53,7 +53,10 @@ pub fn signature(blocks: &[IrBlock], abi: &Abi) -> Signature {
     }
     let mut params = BTreeMap::new();
     for n in blocks.iter().flat_map(|b| &b.nodes) {
-        if !matches!(n.kind.as_str(), "return" | "phi" | "opaque" | "call") {
+        if !matches!(
+            n.kind.as_str(),
+            "return" | "phi" | "opaque" | "call" | "call_if" | "opaque_if"
+        ) {
             visit(&n.expr, n.expr.bits, false, n.sources[0], abi, &mut params);
         }
     }

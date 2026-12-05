@@ -1,6 +1,7 @@
 use crate::{
     Result,
     analysis::{self, Function, Reference},
+    arm::Mode,
     components::Components,
     image::{Image, LoadOptions},
     ir::{self, Program},
@@ -12,7 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-const GRAPH: &str = "cfg-7";
+const GRAPH: &str = "cfg-8";
 const IR: &str = "ir-5";
 const INDEX: &str = "index-3";
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -20,6 +21,8 @@ pub struct Found {
     pub address: u64,
     pub name: String,
     pub evidence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm_mode: Option<Mode>,
     pub instructions: usize,
     pub complete: bool,
     pub diagnostics: Vec<String>,
@@ -27,6 +30,8 @@ pub struct Found {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Link {
     pub function: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_mode: Option<Mode>,
     #[serde(flatten)]
     pub reference: Reference,
 }
@@ -82,7 +87,7 @@ impl Engine {
             .transpose()?;
         let cached = project
             .as_ref()
-            .map(|p| p.read("loader-3", &components.revision))
+            .map(|p| p.read("loader-4", &components.revision))
             .transpose()?
             .flatten()
             .and_then(|v| serde_json::from_slice::<crate::image::Layout>(&v).ok());
@@ -94,7 +99,7 @@ impl Engine {
             if let Some(p) = &mut project {
                 p.remember(&i.header)?;
                 p.write(
-                    "loader-3",
+                    "loader-4",
                     &components.revision,
                     &serde_json::to_vec(i.layout())?,
                 )?
@@ -177,16 +182,43 @@ impl Engine {
         Ok(())
     }
     pub fn function(&mut self, a: u64, limit: usize) -> Result<Function> {
-        let key = format!("{a:x}/{limit}");
+        let mut mode = Mode::from_arch(crate::decode::architecture(&self.image, a));
+        if mode.is_some()
+            && !self.image.starts.contains_key(&a)
+            && self
+                .image
+                .arm_region(a)
+                .is_none_or(|r| !r.mapping && r.start != a)
+        {
+            // A stripped BLX destination can have a different ISA from the image entry.
+            let index = self.index(limit, 1)?;
+            let mut evidence = index
+                .functions
+                .iter()
+                .filter(|f| f.address == a && f.instructions != 0)
+                .filter_map(|f| f.arm_mode);
+            if let Some(first) = evidence.next() {
+                if evidence.any(|other| other != first) {
+                    return Err(format!("conflicting ARM and Thumb call evidence at {a:#x}").into());
+                }
+                mode = Some(first);
+            }
+        }
+        let key = graph_key(a, limit, mode);
         if let Some(f) = self.cached(GRAPH, &key)? {
             return Ok(f);
         }
-        let f = self.components.analyze(&self.image, a, limit)?;
+        let f = self.components.analyze_as(
+            &self.image,
+            a,
+            limit,
+            mode.and_then(Mode::arch).unwrap_or(&self.image.header.arch),
+        )?;
         self.save(GRAPH, &key, &f)?;
         Ok(f)
     }
     pub fn ir(&mut self, f: &Function, limit: usize, opt: bool) -> Result<Program> {
-        let key = format!("{:x}/{limit}/{opt}/{GRAPH}", f.entry);
+        let key = format!("{:x}/{}/{limit}/{opt}/{GRAPH}", f.entry, f.arch);
         if let Some(p) = self.cached(IR, &key)? {
             return Ok(p);
         }
@@ -240,7 +272,20 @@ impl Engine {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()?;
-        let mut pending = self.image.starts.clone();
+        let mut pending = self
+            .image
+            .starts
+            .iter()
+            .map(|(&a, evidence)| {
+                (
+                    (
+                        a,
+                        Mode::from_arch(crate::decode::architecture(&self.image, a)),
+                    ),
+                    evidence.clone(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         let mut done = BTreeSet::new();
         let mut index = Index::default();
         while !pending.is_empty() {
@@ -257,7 +302,7 @@ impl Engine {
                 if done.len() > 100000 {
                     return Err("function index limit reached".into());
                 }
-                let k = format!("{a:x}/{limit}");
+                let k = graph_key(a.0, limit, a.1);
                 if let Some(f) = self.cached::<Function>(GRAPH, &k)? {
                     results.push((a, ev, Ok(f)))
                 } else {
@@ -268,7 +313,18 @@ impl Engine {
             let components = &self.components;
             let new = pool.install(|| {
                 jobs.into_par_iter()
-                    .map(|(a, ev)| (a, ev, components.analyze(image, a, limit)))
+                    .map(|(a, ev)| {
+                        (
+                            a,
+                            ev,
+                            components.analyze_as(
+                                image,
+                                a.0,
+                                limit,
+                                a.1.and_then(Mode::arch).unwrap_or(&image.header.arch),
+                            ),
+                        )
+                    })
                     .collect::<Vec<_>>()
             });
             if let Some(p) = &mut self.project {
@@ -278,7 +334,14 @@ impl Engine {
                     if let Ok(f) = result {
                         let data = serde_json::to_vec(f)?;
                         size += data.len();
-                        batch.push((format!("{}/{a:x}/{limit}", self.components.revision), data));
+                        batch.push((
+                            format!(
+                                "{}/{}",
+                                self.components.revision,
+                                graph_key(a.0, limit, a.1)
+                            ),
+                            data,
+                        ));
                         if size >= 8 << 20 {
                             flush(p.as_mut(), &batch)?;
                             batch.clear();
@@ -291,22 +354,24 @@ impl Engine {
                 }
             }
             results.extend(new);
-            for (a, evidence, result) in results {
+            for ((a, mode), evidence, result) in results {
                 let (count, diagnostics) = match result {
                     Ok(f) => {
                         for r in f.references {
                             if r.kind == "call"
-                                && let Some(t) = r
-                                    .to
-                                    .filter(|&t| self.image.code(t).is_some() && !done.contains(&t))
+                                && let Some(t) = r.to.filter(|&t| {
+                                    self.image.code(t).is_some()
+                                        && !done.contains(&(t, r.target_mode))
+                                })
                             {
                                 pending
-                                    .entry(t)
+                                    .entry((t, r.target_mode))
                                     .or_insert_with(|| "direct call (inferred)".into());
                             }
                             crate::bounded(index.references.len())?;
                             index.references.push(Link {
                                 function: a,
+                                function_mode: mode,
                                 reference: r,
                             });
                         }
@@ -325,6 +390,7 @@ impl Engine {
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("sub_{a:x}")),
                     evidence,
+                    arm_mode: mode,
                     instructions: count,
                     complete: diagnostics.is_empty(),
                     diagnostics,
@@ -332,10 +398,15 @@ impl Engine {
             }
         }
         analysis::checkpoint()?;
-        index.functions.sort_by_key(|f| f.address);
-        index
-            .references
-            .sort_by_key(|r| (r.function, r.reference.from, r.reference.to));
+        index.functions.sort_by_key(|f| (f.address, f.arm_mode));
+        index.references.sort_by_key(|r| {
+            (
+                r.function,
+                r.function_mode,
+                r.reference.from,
+                r.reference.to,
+            )
+        });
         for (i, link) in index.references.iter().enumerate() {
             if let Some(a) = link.reference.to {
                 index.by_target.entry(a).or_default().push(i)
@@ -346,6 +417,13 @@ impl Engine {
         }
         self.save(INDEX, &key, &index)?;
         Ok(index)
+    }
+}
+
+fn graph_key(address: u64, limit: usize, mode: Option<Mode>) -> String {
+    match mode.and_then(Mode::arch) {
+        Some(arch) => format!("{address:x}/{limit}/{arch}"),
+        None => format!("{address:x}/{limit}"),
     }
 }
 

@@ -50,7 +50,15 @@ impl Default for Components {
     }
 }
 impl Components {
-    pub fn decoder(&self, image: &Image, entry: u64) -> Result<Box<dyn Decoder>> {
+    pub fn decoder<'a>(&self, image: &'a Image, entry: u64) -> Result<Box<dyn Decoder + 'a>> {
+        if matches!(image.header.arch.as_str(), "arm32" | "thumb") {
+            return Ok(Box::new(crate::arm::ImageDecoder::open(
+                image,
+                entry,
+                self.decoders.get("arm32").copied(),
+                self.decoders.get("thumb").copied(),
+            )?));
+        }
         let arch = decode::architecture(image, entry);
         let factory = self
             .decoders
@@ -59,13 +67,16 @@ impl Components {
         factory(arch, image.header.big_endian)
     }
     pub fn analyze(&self, image: &Image, entry: u64, limit: usize) -> Result<Function> {
+        self.analyze_as(image, entry, limit, decode::architecture(image, entry))
+    }
+    pub(crate) fn analyze_as(
+        &self,
+        image: &Image,
+        entry: u64,
+        limit: usize,
+        arch: &str,
+    ) -> Result<Function> {
         let mut d = self.decoder(image, entry)?;
-        analysis::traverse(
-            d.as_mut(),
-            image,
-            entry,
-            limit,
-            decode::architecture(image, entry),
-        )
+        analysis::traverse(d.as_mut(), image, entry, limit, arch)
     }
 }
