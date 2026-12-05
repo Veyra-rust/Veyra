@@ -107,3 +107,34 @@ fn cli_lifts_an_aarch64_function() {
             .any(|line| line["text"].as_str().unwrap().contains("return 7;"))
     );
 }
+
+#[test]
+fn arm32_register_operands_keep_their_scalar_and_vector_widths() {
+    let mut decoder = builtin("arm32", false).unwrap();
+    for (word, names, width) in [
+        (0xee30_0a81_u32, ["s0", "s1", "s2"], 32), // vadd.f32
+        (0xee31_0b02, ["d0", "d1", "d2"], 64),     // vadd.f64
+        (0xf222_0844, ["q0", "q1", "q2"], 128),    // vadd.i32
+    ] {
+        let i = decoder.decode(&word.to_le_bytes(), 0x1000).unwrap();
+        assert_eq!(i.operands.len(), names.len());
+        for (o, name) in i.operands.iter().zip(names) {
+            assert_eq!(o.arg, Arg::Reg { name: name.into() });
+            assert_eq!(o.width, width);
+        }
+    }
+}
+
+#[test]
+fn explicit_arm_address_writeback_stays_visible_to_the_lifter() {
+    let mut decoder = veyra::decode::builtin("arm32", false).unwrap();
+    // str r0, [r1, #4]! and ldm r0!, {r2,r3} both modify an explicit base.
+    for word in [0xe5a1_0004_u32, 0xe8b0_000c] {
+        assert!(
+            decoder
+                .decode(&word.to_le_bytes(), 0x1000)
+                .unwrap()
+                .modified
+        );
+    }
+}

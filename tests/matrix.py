@@ -106,6 +106,73 @@ def verify_leaf(vra, path, arch, fmt, opt):
         assert result == (x + 3) & 0xffffffff, (arch, fmt, opt, x, result)
 
 
+class StackTrace(dict):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def __setitem__(self, address, value):
+        self.events.append(("store", address, value))
+        super().__setitem__(address, value)
+
+    def __getitem__(self, address):
+        value = super().__getitem__(address)
+        self.events.append(("load", address, value))
+        return value
+
+
+def verify_arm_stack(vra, obj, function, saved_reg):
+    flags = ("--function", function)
+    asm = inspect(vra, "disasm", obj, *flags)["instructions"]
+    push, pop = asm[0], asm[-1]
+    assert [push["flow"], pop["flow"]] == ["next", "return"]
+    assert [op["name"] for op in push["operands"]] == [saved_reg, "lr"]
+    assert [op["name"] for op in pop["operands"]] == [saved_reg, "pc"]
+    assert not push["modified"] and not pop["modified"]
+    cfg = inspect(vra, "cfg", obj, *flags)
+    block, = cfg["blocks"]
+    assert block["end"] == pop["address"] + pop["size"] and block["edges"] == [], block
+    ir_block, = inspect(vra, "ir", obj, *flags, "--unoptimized")["blocks"]
+    for sp, saved, lr, x in [(0x8000, 0x13572468, 0x80000101, 9),
+                             (0x9000, 0xfedcba98, 0x40002000, 0xffffffff)]:
+        registers = {"sp_in": sp, saved_reg + "_in": saved, "lr_in": lr,
+                     "r0_in": x, "memory_in": 0, "flags_in": 0}
+        memory = StackTrace()
+        effects = {}
+        for node in ir_block["nodes"]:
+            assert node["kind"] != "opaque", node
+            source, = node["sources"]
+            start = len(memory.events)
+            value = eval_expr(node["expr"], registers, memory)
+            events = effects.setdefault(source, [])
+            events.extend(memory.events[start:])
+            if dest := node["dest"]:
+                registers[dest] = value
+                if not dest.startswith("memory_"):
+                    events.append(("assign", dest.rsplit("_i", 1)[0], value))
+            elif node["kind"] == "return":
+                events.append(("return", value))
+        assert effects[push["address"]] == [
+            ("store", sp - 8, saved), ("store", sp - 4, lr), ("assign", "sp", sp - 8)]
+        assert effects[pop["address"]] == [
+            ("load", sp - 8, saved), ("assign", saved_reg, saved),
+            ("load", sp - 4, lr), ("assign", "return_target", lr),
+            ("assign", "sp", sp), ("return", (x + 3) & 0xffffffff)]
+
+
+def verify_stack_encodings(vra, cc, root):
+    # A C compiler may omit the frame in an ARM leaf even at -O0. Always
+    # exercise the exact A32 prologue/epilogue as well as narrow and wide Thumb.
+    for name, reg, directive in (("a32", "r11", ".arm"), ("narrow", "r4", ".thumb\n.thumb_func"),
+                                 ("wide", "r11", ".thumb\n.thumb_func")):
+        asm, obj = root / (name + ".s"), root / (name + ".o")
+        asm.write_text(f".syntax unified\n.global stack_leaf\n{directive}\n"
+                       f"stack_leaf:\n push {{{reg}, lr}}\n mov {reg}, r0\n"
+                       f" adds r0, #3\n pop {{{reg}, pc}}\n")
+        run(cc, "-target", "armv7-unknown-linux-gnueabihf", "-c", asm, "-o", obj)
+        verify_arm_stack(vra, obj, "stack_leaf", reg)
+
+
 def verify_stripped_dispatch(vra, cc, linker, root):
     obj, named, stripped = (root / name for name in ("dispatch.o", "named", "stripped"))
     for mode in ("-fPIC", "-fno-pic"):
@@ -225,10 +292,11 @@ def main():
             fp_call_matrix.verify(vra, args.cc, root)
         a64_memory.verify(vra, args.cc, root)
         vector_matrix.verify(vra, args.cc, root)
-        # Inspect a licensed third-party object from the decoder installed for this build.
-        libdir = Path(run("pkg-config", "--variable=libdir", "capstone").decode().strip())
-        archive = libdir / "libcapstone.a"
-        if archive.is_file():
+        # Include a third-party object when a local Capstone static library is available.
+        pc = shutil.which("pkg-config")
+        libdir = subprocess.run([pc, "--variable=libdir", "capstone"], capture_output=True, text=True) if pc else None
+        archive = Path(libdir.stdout.strip()) / "libcapstone.a" if libdir and libdir.returncode == 0 and libdir.stdout.strip() else None
+        if archive and archive.is_file():
             members = run("ar", "t", archive).decode().splitlines()
             member = next(m for m in members if Path(m).name in ("cs.o", "cs.c.o"))
             obj = root / "capstone.o"
@@ -245,10 +313,15 @@ def main():
                 header = inspect(vra, "info", path)["header"]
                 assert (header["format"], header["arch"]) == (fmt, arch), header
                 verify_leaf(vra, path, arch, fmt, opt)
+                if arch == "arm32" and opt == 0:
+                    listing = inspect(vra, "disasm", path, "--function", "add_three")["instructions"]
+                    if listing[0]["mnemonic"] == "push" and listing[0]["arguments"] == "{r11, lr}":
+                        verify_arm_stack(vra, path, "add_three", "r11")
                 assert inspect(vra, "strings", path, "--filter", "Veyra portable")
                 assert inspect(vra, "relocations", path)
                 objects[triple] = path
-        print("16 cross-compiled objects, 96 source/IR value comparisons passed")
+        verify_stack_encodings(vra, args.cc, root)
+        print("16 cross-compiled objects, 96 source/IR value comparisons and ARM/Thumb stack effects passed")
         macho = root / "metadata.o"
         run(args.cc, "-target", "arm64-apple-macos11", "-c", ROOT / "tests/fixtures/metadata.m", "-o", macho)
         metadata = inspect(vra, "metadata", macho)

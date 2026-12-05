@@ -14,9 +14,9 @@ use std::{
     path::Path,
 };
 const GRAPH: &str = if cfg!(feature = "legacy-capstone") {
-    "cfg-13"
+    "cfg-14-legacy"
 } else {
-    "cfg-13-opstone"
+    "cfg-14-opstone"
 };
 const IR: &str = "ir-13";
 const INDEX: &str = "index-6";

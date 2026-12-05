@@ -1,24 +1,18 @@
 # Veyra
 
-Veyra is a Rust library and a terminal application named `vra` for static binary comprehension. Open a native executable, find a function, inspect its control flow and render source-mapped C-like pseudocode. The loader, graph analysis, SSA construction, optimization and renderer run in the process. Veyra decodes ARM64 and ARM64e with Opstone, a Rust library. The default build also supports x86, x86-64, ARM32 and Thumb through Capstone 5. [Opstone source](https://github.com/speedyfriend433/Opstone)
+Veyra is a Rust library and a terminal application named `vra` for static binary comprehension. Open a native executable, find a function, inspect its control flow and render source-mapped C-like pseudocode. The loader, graph analysis, SSA construction, optimization and renderer run in the process. Veyra uses Opstone for ARM64, ARM64e, x86, x86-64, ARM32 and Thumb in its default build. [Opstone implementation and verified coverage](https://github.com/Veyra-rust/Opstone)
 
 ## Install
 
-For a source installation on Unix, use Rust 1.88 or newer, Cargo, a C compiler, pkg-config, Capstone 5 development headers and SQLite 3 development headers. The default build needs the x86 and ARM backends in Capstone. Cargo fetches Opstone at the revision pinned in the manifest. Check the library selected by pkg-config before building.
+For a source installation on Unix, use Rust 1.88 or newer, Cargo, a C compiler and SQLite 3 development headers. Cargo fetches the Opstone revision pinned in the manifest.
 
 ```sh
-pkg-config --modversion capstone sqlite3
 cargo install --locked --path .
-vra --version
 ```
 
-Cargo installs the executable into its configured binary directory, normally `~/.cargo/bin`. For a local build, run `cargo build --release --locked` and use `./target/release/vra`. On macOS, Homebrew supplies the native packages. On Linux, distributions with Capstone 4 or 6 can build the pinned 5.0.9 release using the commands in CI. [Pinned dependency build](.github/workflows/check.yml)
+On Windows, use the MSVC Rust toolchain and Visual Studio C++ Build Tools. The Windows build bundles SQLite. The same Cargo command installs the default six-mode executable.
 
-For an ARM64 and ARM64e analysis build, use `cargo install --locked --no-default-features --path .`. This build uses Opstone as its sole decoder and requires only SQLite as a native dependency. The host CPU can be any architecture supported by Rust. Format inspection works across architectures in both builds.
-
-Release archives contain the native executable, documentation, license notices and a separate SHA-256 checksum. Extract the archive for your operating system and architecture, place `vra` or `vra.exe` on PATH, and run `vra --version`. [GitHub releases](https://github.com/speedyfriend433/Veyra/releases)
-
-For a Windows x64 source build, use the MSVC Rust toolchain and Visual Studio C++ Build Tools. Set `VEYRA_CAPSTONE_ROOT` to a Capstone 5 static installation containing `include/capstone/capstone.h` and `lib/capstone.lib`, then run `cargo install --locked --path .`. For the Opstone-only build, use the same `--no-default-features` install command as on Unix. The Windows build bundles SQLite. CI builds Capstone from its pinned, checksum-verified source on all three hosts.
+An opt-in `legacy-capstone` feature selects the older Capstone 5 bridge for x86, x86-64, ARM32 and Thumb. To use that feature on Unix, install Capstone 5 with pkg-config. On Windows, point `VEYRA_CAPSTONE_ROOT` at the static Capstone installation. Use `cargo install --locked --path . --features legacy-capstone` to build that configuration.
 
 ## First session
 

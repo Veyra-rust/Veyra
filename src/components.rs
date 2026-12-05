@@ -28,11 +28,7 @@ pub struct Components {
 impl Default for Components {
     fn default() -> Self {
         let mut decoders: BTreeMap<String, DecoderFactory> = BTreeMap::new();
-        for arch in ["arm64", "arm64e"] {
-            decoders.insert(arch.into(), decode::builtin);
-        }
-        #[cfg(feature = "legacy-capstone")]
-        for arch in ["arm32", "thumb", "x86", "x86-64"] {
+        for arch in ["arm64", "arm64e", "arm32", "thumb", "x86", "x86-64"] {
             decoders.insert(arch.into(), decode::builtin);
         }
         Self {

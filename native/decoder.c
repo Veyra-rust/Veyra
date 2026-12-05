@@ -97,7 +97,12 @@ static void operands(rea_decoder *d, rea_instruction *o) {
                      x->op_count > 8;
       if (a.type == ARM_OP_REG) {
         p->kind = REA_REG;
-        p->width = 32;
+        if (a.reg >= ARM_REG_D0 && a.reg <= ARM_REG_D31)
+          p->width = 64;
+        else if (a.reg >= ARM_REG_Q0 && a.reg <= ARM_REG_Q15)
+          p->width = 128;
+        else
+          p->width = 32;
         reg_name(d->handle, a.reg, p->reg);
       }
       if (a.type == ARM_OP_IMM) {

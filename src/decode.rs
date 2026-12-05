@@ -1,5 +1,7 @@
 #[cfg(feature = "legacy-capstone")]
 mod legacy;
+#[cfg(not(feature = "legacy-capstone"))]
+mod native_modes;
 mod opstone;
 use crate::{Result, image::Image};
 use serde::{Deserialize, Serialize};
@@ -148,6 +150,8 @@ pub fn builtin(arch: &str, big: bool) -> Result<Box<dyn Decoder>> {
         "arm32" | "thumb" | "x86" | "x86-64" => {
             Ok(Box::new(legacy::LegacyDecoder::new(arch, big)?))
         }
+        #[cfg(not(feature = "legacy-capstone"))]
+        "arm32" | "thumb" | "x86" | "x86-64" => native_modes::new(arch, big),
         _ => Err(format!("no built-in decoder for {arch} in this build").into()),
     }
 }

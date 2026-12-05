@@ -1,8 +1,8 @@
 # Third-party attribution
 
-Veyra uses Opstone for ARM64 and ARM64e decoding. Cargo pins commit `06ea3a1`. Release archives include Opstone’s BSD license, its notice, and the complete Capstone and LLVM notices for the derived tables and decoder. [Opstone source and notices](https://github.com/speedyfriend433/Opstone/tree/06ea3a14d01f4258398bde6412cc8be6e5085265)
+The default Veyra build uses Opstone for all six decoder modes. The exact Git revision is in Cargo.lock. Release archives include Opstone’s BSD license, its notice, and the complete Capstone and LLVM notices for the derived tables and decoder. [Opstone source and notices](https://github.com/Veyra-rust/Opstone)
 
-The default build uses Capstone 5 for x86, x86-64, ARM32 and Thumb. SQLite 3 provides the project store. Capstone includes LLVM-derived decoder tables. The native license notices accompany this tree. [Capstone notice](licenses/Capstone.txt) · [LLVM notice](licenses/Capstone-LLVM.txt) · [SQLite public domain dedication](https://sqlite.org/copyright.html)
+The optional legacy-capstone feature uses Capstone 5 for x86, x86-64, ARM32 and Thumb. SQLite 3 provides the project store. Capstone includes LLVM-derived decoder tables. The native license notices accompany this tree. [Capstone notice](licenses/Capstone.txt) · [LLVM notice](licenses/Capstone-LLVM.txt) · [SQLite public domain dedication](https://sqlite.org/copyright.html)
 
 Cargo.lock records the following resolved packages, including build tools, tests and target-specific dependencies. License expressions come from the manifests distributed with those packages.
 
@@ -61,6 +61,7 @@ Cargo.lock records the following resolved packages, including build tools, tests
 | [objc2-encode](https://crates.io/crates/objc2-encode/4.1.0) | 4.1.0 | MIT |
 | [object](https://crates.io/crates/object/0.40.0) | 0.40.0 | Apache-2.0 OR MIT |
 | [once_cell](https://crates.io/crates/once_cell/1.21.4) | 1.21.4 | MIT OR Apache-2.0 |
+| [Opstone](https://github.com/Veyra-rust/Opstone/tree/bf4396d5cbf291bc15d1a086bc84ae3538e85355) | 0.1.0 (`bf4396d`) | BSD-3-Clause AND (Apache-2.0 WITH LLVM-exception) AND NCSA |
 | [pdb2](https://crates.io/crates/pdb2/0.11.0) | 0.11.0 | MIT OR Apache-2.0 |
 | [pin-project-lite](https://crates.io/crates/pin-project-lite/0.2.19) | 0.2.19 | Apache-2.0 OR MIT |
 | [pkg-config](https://crates.io/crates/pkg-config/0.3.34) | 0.3.34 | MIT OR Apache-2.0 |

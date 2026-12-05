@@ -525,11 +525,11 @@ fn stack_instruction(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
     }
     if matches!(c.arch, "arm32" | "thumb")
         && !i.modified
-        && matches!(i.mnemonic.as_str(), "push" | "pop")
+        && matches!(i.arm_opcode(), "push" | "pop")
         && !ops.is_empty()
     {
         let count = ops.len() as i64;
-        let push = i.mnemonic == "push";
+        let push = i.arm_opcode() == "push";
         for (j, op) in ops.iter().enumerate() {
             let Arg::Reg { name } = &op.arg else {
                 return None;

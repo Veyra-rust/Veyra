@@ -423,6 +423,52 @@ fn persistent_project_isolates_content_and_annotations() {
     assert_eq!(cli(&path, "annotations", &extra)["names"], json!({}));
 }
 #[test]
+fn decoder_upgrade_rebuilds_cached_index_and_keeps_annotations() {
+    let (dir, _) = raw(&[0xb8, 1, 0, 0, 0, 0xc3], "x86-64");
+    let path = dir.path().join("sample.bin");
+    let db = dir.path().join("upgrade.sqlite");
+    let options = LoadOptions {
+        arch: Some("x86-64".into()),
+        base: 0x1000,
+        raw: true,
+        slice: None,
+    };
+    let open = || veyra::engine::Engine::open(&path, &options, Some(&db)).unwrap();
+    {
+        let mut engine = open();
+        engine.annotate(0x1000, "name", "answer").unwrap();
+        engine.annotate(0x1000, "comment", "returns one").unwrap();
+        // This is the persisted index from the old x86-64 Opstone-only build.
+        let index = json!({
+            "functions": [{"address":4096, "name":"sub_1000", "evidence":"raw base",
+                "instructions":0, "complete":false, "diagnostics":["no decoder for x86-64"]}],
+            "references":[], "by_target":{}, "by_symbol":{}
+        });
+        let store = engine.project.as_mut().unwrap();
+        store
+            .write(
+                "index-6",
+                "builtins-1/128/cfg-13-opstone",
+                &serde_json::to_vec(&index).unwrap(),
+            )
+            .unwrap();
+    }
+    for warm in [false, true] {
+        let mut engine = open();
+        assert_eq!(engine.resolve("answer").unwrap(), 0x1000);
+        assert_eq!(engine.comments[&0x1000], "returns one");
+        let misses = engine.misses;
+        let index = engine.index(128, 1).unwrap();
+        let [function] = index.functions.as_slice() else {
+            panic!("expected one function")
+        };
+        assert!(function.complete, "{:?}", function.diagnostics);
+        assert_eq!(function.instructions, 2);
+        assert_eq!(engine.misses == misses, warm);
+    }
+}
+
+#[test]
 fn project_and_public_digest_keep_sha256_identity_across_hash_chunks() {
     let (dir, image) = raw(&vec![b'a'; (4 << 20) + 1], "x86-64");
     let expected = "acd560a1e1d523c090ab93aed616d154b7b5e8206a153cced729d83f2c7dcfc3";

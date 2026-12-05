@@ -36,7 +36,7 @@ def main():
         shutil.copytree(ROOT / "licenses", stage / "licenses")
         meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"], cwd=ROOT))
         for pkg in meta["packages"]:
-            if not pkg["source"]:
+            if pkg["name"] == "veyra" and not pkg["source"]:
                 continue
             package_dir = Path(pkg["manifest_path"]).parent
             license_dir = stage / "licenses" / f"{pkg['name']}-{pkg['version']}"

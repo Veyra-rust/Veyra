@@ -6,7 +6,7 @@ The `veyra` crate owns the image model and analysis algorithms. `vra` parses a c
 | --- | --- |
 | image, headers, discovery | Map the file, select a slice, normalize addresses, seed functions from recorded metadata |
 | metadata, runtime | Inspect format-specific records, resolve selected language descriptors, look up DWARF lines |
-| decode | Select Opstone for ARM64 and ARM64e through the same factory in the CLI, library and component registry. Normalize typed operands, access flags, vector shapes and control transfers. The optional native adapter supplies the x86 and AArch32 families. |
+| decode | Use one decoder registry for the CLI and library. The default factories adapt Opstone for all six modes and normalize operands, access flags and control transfers. |
 | analysis, graph | Follow the reachable instructions, form blocks, classify edges, compute graph properties |
 | ir, frame, types | Lift scalar semantics, rename values, track machine effects, infer entry-relative stack offsets and parameter evidence |
 | render | Reconstruct supported control structures and retain line provenance |
@@ -18,7 +18,9 @@ The `veyra` crate owns the image model and analysis algorithms. `vra` parses a c
 
 `decode::builtin` adapts Opstone’s typed operands and rendered assembly. ARM64e enables Opstone’s Apple-specific encodings. Both modes pass the image’s instruction byte order to the decoder. The adapter maps PC-relative literal loads to absolute addresses and separates a post-index memory access from its base update. Opstone can flag architecturally suspect encodings. Veyra treats these as decode failures during traversal. [Adapter](../src/decode/opstone.rs) · [Opstone tests](../tests/opstone.rs)
 
-The remaining decoder migration follows Opstone’s architecture coverage. A new x86 backend needs to expose instruction length, register widths, implicit flag writes, direct targets and memory addressing including segments. ARM32 and Thumb also need condition codes, PC writes, instruction-set changes and enough state for Thumb IT blocks. The existing matrix checks those fields through disassembly, graphs and IR. New decoder behavior requires a fresh graph cache revision. [Compiler matrix](../tests/matrix.py) · [ARM and Thumb fixtures](../tests/arm_matrix.py)
+The x86 adapter retains instruction lengths, register widths, flag writes, branch targets and segmented memory operands. The AArch32 adapter carries Thumb IT state across sequential instructions and exposes predicates and register lists to the lifter. The image decoder handles mode switches between ARM and Thumb. The `legacy-capstone` Cargo feature selects the Capstone 5 bridge for x86, x86-64, ARM32 and Thumb at build time. [Mode adapters](../src/decode/native_modes.rs) · [ARM and Thumb fixtures](../tests/arm_matrix.py)
+
+Decoder changes invalidate graph records and their dependent IR, index and cross-reference caches. Each build configuration has its own graph revision. Loader metadata, names and comments keep their existing keys. [Engine](../src/engine.rs) · [Project upgrade test](../tests/pipeline.rs)
 
 ## Image lifetime and addresses
 

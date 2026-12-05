@@ -12,7 +12,7 @@ name = "vra"
 path = "src/main.rs"
 
 [features]
-default = ["legacy-capstone"]
+default = []
 legacy-capstone = ["dep:cc", "dep:pkg-config"]
 
 [dependencies]
@@ -31,7 +31,7 @@ sha2 = { version = "0.11", default-features = false }
 gimli = { version = "0.34", default-features = false, features = ["read", "endian-reader", "std"] }
 ruzstd = "0.9"
 addr2line = { version = "0.27", default-features = false }
-opstone = { git = "https://github.com/speedyfriend433/Opstone.git", rev = "06ea3a14d01f4258398bde6412cc8be6e5085265", version = "0.1.0" }
+opstone = { git = "https://github.com/Veyra-rust/Opstone.git", rev = "bf4396d5cbf291bc15d1a086bc84ae3538e85355", version = "0.1.0" }
 
 [profile.release]
 lto = "thin"
@@ -45,11 +45,9 @@ tempfile = "3"
 
 [[test]]
 name = "pipeline"
-required-features = ["legacy-capstone"]
 
 [[bench]]
 name = "stages"
-required-features = ["legacy-capstone"]
 harness = false
 
 [build-dependencies]
