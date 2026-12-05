@@ -114,11 +114,23 @@ pub(crate) fn map_file(path: &Path, mode: InputMode) -> Result<Mmap> {
     // Mapped mode requires a stable input. Snapshot mode owns its backing bytes.
     Ok(unsafe { Mmap::map(&file)? })
 }
-pub(crate) fn digest(data: &[u8]) -> String {
-    hmac_sha256::Hash::hash(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+fn hex_digest(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        text.push(char::from(DIGITS[usize::from(b >> 4)]));
+        text.push(char::from(DIGITS[usize::from(b & 0xf)]));
+    }
+    text
+}
+pub(crate) fn project_digest(data: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for chunk in data.chunks(4 << 20) {
+        crate::analysis::checkpoint()?;
+        hash.update(chunk);
+    }
+    Ok(hex_digest(&hash.finalize()))
 }
 pub trait Loader {
     fn load(&self, map: Mmap, options: &LoadOptions) -> Result<Image>;
@@ -593,7 +605,10 @@ impl Image {
             .take_while(move |s| s.address == Some(a))
     }
     pub fn digest(&self) -> &str {
-        self.digest.get_or_init(|| digest(&self.map))
+        self.digest.get_or_init(|| {
+            use sha2::{Digest, Sha256};
+            hex_digest(&Sha256::digest(&self.map))
+        })
     }
     pub fn name(&self, a: u64) -> Option<&str> {
         let i = self.symbols.partition_point(|s| s.address < Some(a));

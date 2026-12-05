@@ -422,6 +422,21 @@ fn persistent_project_isolates_content_and_annotations() {
     assert_eq!(cli(&path, "annotations", &extra)["names"], json!({}));
 }
 #[test]
+fn project_and_public_digest_keep_sha256_identity_across_hash_chunks() {
+    let (dir, image) = raw(&vec![b'a'; (4 << 20) + 1], "x86-64");
+    let expected = "acd560a1e1d523c090ab93aed616d154b7b5e8206a153cced729d83f2c7dcfc3";
+    assert_eq!(image.digest(), expected);
+    let db_path = dir.path().join("hash.sqlite");
+    let path = dir.path().join("sample.bin");
+    cli(&path, "info", &["--project", db_path.to_str().unwrap()]);
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let id: String = db
+        .query_row("SELECT id FROM images", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(id.split('/').next(), Some(expected));
+}
+
+#[test]
 fn sqlite_checks_schema_and_migrates() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("db");

@@ -23,7 +23,7 @@ rustyline = { version = "17", default-features = false, features = ["with-file-h
 rayon = "1.10"
 ctrlc = "3.4"
 shell-words = "1.1"
-hmac-sha256 = "1.1"
+sha2 = { version = "0.11", default-features = false }
 gimli = { version = "0.34", default-features = false, features = ["read", "endian-reader", "std"] }
 ruzstd = "0.9"
 addr2line = { version = "0.27", default-features = false }

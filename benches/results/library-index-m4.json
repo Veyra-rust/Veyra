@@ -1,0 +1,301 @@
+{
+  "revision": "e7cdc2afd448bf6142313043816d27052ae89ff7",
+  "inputs": {
+    "sqlite": {
+      "os": "macOS-27.3-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+      "functions_generated": null,
+      "input": "libsqlite3.3.54.1.dylib",
+      "sha256": "71fe46b392955c6149b0b35d8d5008989dc41457c8c7d0091201d11d9a2a0d6b",
+      "binary_bytes": 1277184,
+      "max_instructions": 128,
+      "samples": 3,
+      "measurements": {
+        "info": {
+          "median_ms": 8.369917,
+          "peak_rss_bytes": 7880704,
+          "latencies_ms": [
+            28.736458,
+            7.13275,
+            8.369917
+          ]
+        },
+        "sections": {
+          "median_ms": 6.567958,
+          "peak_rss_bytes": 7847936,
+          "latencies_ms": [
+            7.393583,
+            6.567958,
+            6.558875
+          ]
+        },
+        "symbols": {
+          "median_ms": 12.338625,
+          "peak_rss_bytes": 7847936,
+          "latencies_ms": [
+            12.86325,
+            12.338625,
+            12.216291
+          ]
+        },
+        "symbols_first_50": {
+          "median_ms": 6.79825,
+          "peak_rss_bytes": 7749632,
+          "latencies_ms": [
+            6.985875,
+            6.79825,
+            6.372209
+          ]
+        },
+        "strings_first_50": {
+          "median_ms": 6.702458,
+          "peak_rss_bytes": 7782400,
+          "latencies_ms": [
+            6.831041,
+            6.316833,
+            6.702458
+          ]
+        },
+        "truncated_header": {
+          "median_ms": 5.111375,
+          "peak_rss_bytes": 5898240,
+          "latencies_ms": [
+            6.718042,
+            5.111375,
+            4.880375
+          ]
+        },
+        "functions_1_workers": {
+          "median_ms": 241.659583,
+          "peak_rss_bytes": 23740416,
+          "latencies_ms": [
+            262.312875,
+            241.659583,
+            237.431042
+          ]
+        },
+        "functions_2_workers": {
+          "median_ms": 149.095292,
+          "peak_rss_bytes": 23838720,
+          "latencies_ms": [
+            208.828583,
+            149.095292,
+            148.353958
+          ]
+        },
+        "functions_4_workers": {
+          "median_ms": 104.827625,
+          "peak_rss_bytes": 23920640,
+          "latencies_ms": [
+            105.2115,
+            103.414125,
+            104.827625
+          ]
+        },
+        "decompile_leaf": {
+          "median_ms": 5.741417,
+          "peak_rss_bytes": 9207808,
+          "latencies_ms": [
+            6.84575,
+            5.741417,
+            5.723958
+          ]
+        },
+        "project_cold": {
+          "median_ms": 411.90775,
+          "peak_rss_bytes": 47038464,
+          "latencies_ms": [
+            411.90775,
+            413.717083,
+            398.529125
+          ]
+        },
+        "project_warm": {
+          "median_ms": 26.714958,
+          "peak_rss_bytes": 24346624,
+          "latencies_ms": [
+            27.943334,
+            26.714958,
+            25.838666
+          ]
+        },
+        "nm_symbols": {
+          "median_ms": 13.95225,
+          "peak_rss_bytes": 4964352,
+          "latencies_ms": [
+            36.941083,
+            13.95225,
+            12.159625
+          ]
+        },
+        "rabin2_symbols": {
+          "median_ms": 59.449333,
+          "peak_rss_bytes": 21168128,
+          "latencies_ms": [
+            246.015459,
+            59.041667,
+            59.449333
+          ]
+        },
+        "rz-bin_symbols": {
+          "median_ms": 45.930916,
+          "peak_rss_bytes": 17825792,
+          "latencies_ms": [
+            266.304667,
+            44.496208,
+            45.930916
+          ]
+        }
+      }
+    },
+    "zstd": {
+      "os": "macOS-27.3-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+      "functions_generated": null,
+      "input": "libzstd.1.6.0.dylib",
+      "sha256": "91b46027de259efcb7c77c3fd1c482304912d501edf360d1364c9f346bc80ad7",
+      "binary_bytes": 815456,
+      "max_instructions": 128,
+      "samples": 3,
+      "measurements": {
+        "info": {
+          "median_ms": 5.368667,
+          "peak_rss_bytes": 7241728,
+          "latencies_ms": [
+            6.079125,
+            5.368667,
+            4.934166
+          ]
+        },
+        "sections": {
+          "median_ms": 6.169708,
+          "peak_rss_bytes": 7208960,
+          "latencies_ms": [
+            6.998208,
+            6.169708,
+            5.398333
+          ]
+        },
+        "symbols": {
+          "median_ms": 7.219625,
+          "peak_rss_bytes": 7208960,
+          "latencies_ms": [
+            7.219416,
+            7.219625,
+            7.58325
+          ]
+        },
+        "symbols_first_50": {
+          "median_ms": 5.580625,
+          "peak_rss_bytes": 7143424,
+          "latencies_ms": [
+            5.700791,
+            5.580625,
+            5.408375
+          ]
+        },
+        "strings_first_50": {
+          "median_ms": 5.187167,
+          "peak_rss_bytes": 7143424,
+          "latencies_ms": [
+            5.187167,
+            5.164917,
+            5.736875
+          ]
+        },
+        "truncated_header": {
+          "median_ms": 5.249,
+          "peak_rss_bytes": 5898240,
+          "latencies_ms": [
+            4.295875,
+            5.249,
+            13.63975
+          ]
+        },
+        "functions_1_workers": {
+          "median_ms": 87.00875,
+          "peak_rss_bytes": 15499264,
+          "latencies_ms": [
+            97.011084,
+            86.893375,
+            87.00875
+          ]
+        },
+        "functions_2_workers": {
+          "median_ms": 56.161583,
+          "peak_rss_bytes": 15433728,
+          "latencies_ms": [
+            56.722166,
+            55.560833,
+            56.161583
+          ]
+        },
+        "functions_4_workers": {
+          "median_ms": 54.141416,
+          "peak_rss_bytes": 15695872,
+          "latencies_ms": [
+            42.015834,
+            54.141416,
+            55.441875
+          ]
+        },
+        "decompile_leaf": {
+          "median_ms": 6.4245,
+          "peak_rss_bytes": 8503296,
+          "latencies_ms": [
+            6.570958,
+            5.196041,
+            6.4245
+          ]
+        },
+        "project_cold": {
+          "median_ms": 135.876875,
+          "peak_rss_bytes": 29442048,
+          "latencies_ms": [
+            135.876875,
+            134.162167,
+            137.092958
+          ]
+        },
+        "project_warm": {
+          "median_ms": 13.493208,
+          "peak_rss_bytes": 12926976,
+          "latencies_ms": [
+            13.290875,
+            13.493208,
+            13.638666
+          ]
+        },
+        "nm_symbols": {
+          "median_ms": 11.588375,
+          "peak_rss_bytes": 4014080,
+          "latencies_ms": [
+            11.275,
+            12.367333,
+            11.588375
+          ]
+        },
+        "rabin2_symbols": {
+          "median_ms": 38.958333,
+          "peak_rss_bytes": 16678912,
+          "latencies_ms": [
+            38.958333,
+            38.537583,
+            39.55625
+          ]
+        },
+        "rz-bin_symbols": {
+          "median_ms": 33.953583,
+          "peak_rss_bytes": 14417920,
+          "latencies_ms": [
+            37.849375,
+            33.398417,
+            33.953583
+          ]
+        }
+      }
+    }
+  }
+}

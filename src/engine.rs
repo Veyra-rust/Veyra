@@ -77,7 +77,7 @@ impl Engine {
                     p,
                     format!(
                         "{}/{:?}/{}/{}",
-                        crate::image::digest(&map),
+                        crate::image::project_digest(&map)?,
                         o.arch,
                         o.raw,
                         o.base

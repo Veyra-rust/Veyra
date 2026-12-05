@@ -61,3 +61,34 @@ A second M4 run used a generated binary with 8,192 functions (417,256 bytes) and
 python3 benches/commands.py --functions 8192 --samples 3 --max-instructions 128
 python3 benches/commands.py --binary /path/to/libcapstone.5.dylib --function cs_version --samples 3 --max-instructions 128
 ```
+
+## Reopening a content-identified project
+
+These Apple M4 measurements compare full-process `vra info FILE --project DB` on commit `7112f67` with the CPU-dispatched SHA-256 implementation. Each input used one database populated with the earlier binary. Both executables reported a layout cache hit and used the SHA-256 ID independently calculated by Python. The two builds alternated order over nine trials each. File data was warm in the OS page cache. [Input and executable hashes, raw timings and peak RSS](../benches/results/project-reopen-m4.json)
+
+| Input | Size | Previous median | New median | Previous / new peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Generated raw image | 64 MiB | 132.91 ms | 34.75 ms | 70.73 / 70.72 MiB |
+| LLVM libclang | 36.98 MiB | 100.91 ms | 43.58 ms | 85.28 / 85.30 MiB |
+| SQLite library | 1.22 MiB | 10.03 ms | 7.93 ms | 9.61 / 9.64 MiB |
+
+```sh
+python3 benches/project_open.py --before /path/to/earlier/vra --after target/release/vra \
+    --binary /path/to/libclang.dylib --binary /path/to/libsqlite3.dylib
+```
+
+A project open still verifies every input byte. The hasher uses CPU SHA instructions when supported and checks for cancellation between 4 MiB chunks. Timing includes process startup, hash computation, SQLite work, layout decoding and formatting. [SHA-2 implementation and backends](https://docs.rs/sha2/0.11.3/sha2/)
+
+## Whole-library indexing
+
+The command benchmark also ran against SQLite 3.54.1 and Zstandard 1.6.0 on the M4. Each fresh process used an instruction limit of 128 per function. The table shows median elapsed times over three samples. The warm project had already been indexed in a separate process. This run used commit `e7cdc2a`, before the change to content hashing. [Input identities, timing samples and peak memory](../benches/results/library-index-m4.json)
+
+| Input | One worker | Four workers | Cold project | Warm project |
+| --- | ---: | ---: | ---: | ---: |
+| SQLite | 241.7 ms | 104.8 ms | 411.9 ms | 26.7 ms |
+| Zstandard | 87.0 ms | 54.1 ms | 135.9 ms | 13.5 ms |
+
+```sh
+python3 benches/commands.py --samples 3 --max-instructions 128 --binary /path/to/libsqlite3.dylib --function sqlite3_libversion_number
+python3 benches/commands.py --samples 3 --max-instructions 128 --binary /path/to/libzstd.dylib --function ZSTD_versionNumber
+```
