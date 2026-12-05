@@ -387,7 +387,15 @@ def corevideo(vra, path):
     zero, = [n for n in nodes if n["kind"] == "return"]
     assert zero["expr"] == {"op": "constant", "args": 0, "bits": 64}
     assert set(zero["sources"]) == {cbz["address"], ret["address"]}
-    lines = query(vra, "decompile", path, *opts)["lines"]
+    view = query(vra, "decompile", path, *opts)
+    lines = view["lines"]
+    assert view["omitted_frame"] and not any("goto " in l["text"] for l in lines)
+    from frame_matrix import cfg_path, displayed_path
+    cfg = query(vra, "cfg", path, *opts)
+    for null in (False, True):
+        for dispatch in (False, True):
+            decisions = {"cbz": null, "tbz": dispatch}
+            assert displayed_path(view, instructions, decisions) == cfg_path(cfg, instructions, decisions)
     result = "result_" + call["id"]
     assert any(result in l["text"] and "(x0_in)" in l["text"] for l in lines if bl["address"] in l["instructions"])
     assert any(result + " == 0" in l["text"] for l in lines if cbz["address"] in l["instructions"])
@@ -419,6 +427,8 @@ def verify(vra, cc, root):
         apple_tools(vra, root, lib)
     arm64e(vra, cc, root)
     call_edges(vra, cc, root)
+    from frame_matrix import assembly
+    assembly(vra, cc, root)
     print("Mach-O slice selection, project isolation, metadata recovery and ARM64e rendering passed")
 
 

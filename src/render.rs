@@ -1,3 +1,4 @@
+mod frame_view;
 use crate::{
     analysis::{Edge, Function},
     ir::{Expr, Node, Program, Term},
@@ -12,12 +13,42 @@ pub struct Line {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pseudocode {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_frame: Vec<FrameOmission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded_argument_copies: Vec<ArgumentCopy>,
     pub lines: Vec<Line>,
     pub assembly_to_lines: BTreeMap<u64, Vec<usize>>,
     pub ir_to_lines: BTreeMap<String, Vec<usize>>,
     pub diagnostics: Vec<String>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FrameOmission {
+    pub instruction: u64,
+    pub ir: String,
+    pub reason: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArgumentCopy {
+    pub entry_sp_offset: i64,
+    pub bits: u16,
+    pub store: u64,
+    pub load: u64,
+    pub call: u64,
+}
 pub trait Renderer {
+    fn render_macho(
+        &self,
+        f: &Function,
+        mut p: Program,
+        name: &str,
+        passes: &[Box<dyn crate::ir::Pass + Send + Sync>],
+    ) -> Pseudocode {
+        for pass in passes {
+            pass.run(&mut p);
+        }
+        self.render(f, &p, name)
+    }
     fn render(&self, function: &Function, ir: &Program, name: &str) -> Pseudocode;
 }
 pub struct CLike;
@@ -65,6 +96,7 @@ fn target(e: &Edge) -> String {
     )
 }
 struct Writer<'a> {
+    compact_return: bool,
     lines: Vec<Line>,
     defs: BTreeMap<&'a str, &'a Node>,
     inline: BTreeSet<&'a str>,
@@ -241,7 +273,8 @@ impl<'nodes> Writer<'nodes> {
         });
     }
     fn body(&mut self, nodes: &[Node], indent: usize) {
-        for n in nodes {
+        let mut nodes = nodes.iter().peekable();
+        while let Some(n) = nodes.next() {
             if n.dest
                 .as_ref()
                 .is_some_and(|s| self.inline.contains(s.as_str()))
@@ -377,6 +410,32 @@ impl<'nodes> Writer<'nodes> {
                         &[n],
                     )
                 }
+                "guard" if matches!(&n.expr.term,Term::Apply(op,_) if op.starts_with("ptrauth_auth_")) =>
+                {
+                    let mut from = vec![n];
+                    let auth = self.expr(&n.expr, &mut from);
+                    let mnemonic = n.text.as_deref().unwrap_or("ret");
+                    if self.compact_return && nodes.peek().is_some_and(|ret| ret.kind == "return") {
+                        let ret = nodes.next().unwrap();
+                        from.push(ret);
+                        let result = if matches!(&ret.expr.term,Term::Apply(op,_) if op=="void") {
+                            String::new()
+                        } else {
+                            format!(" {}", self.expr(&ret.expr, &mut from))
+                        };
+                        self.line(
+                            indent,
+                            format!("return{result}; /* {mnemonic} requires {auth} */"),
+                            &from,
+                        );
+                    } else {
+                        self.line(
+                            indent,
+                            format!("require_authentication({mnemonic:?}, {auth});"),
+                            &from,
+                        );
+                    }
+                }
                 "guard" => self.line(
                     indent,
                     format!(
@@ -506,6 +565,47 @@ fn cases<'a>(
 
 impl Renderer for CLike {
     fn render(&self, f: &Function, p: &Program, name: &str) -> Pseudocode {
+        self.emit_function(f, p, name, false)
+    }
+    fn render_macho(
+        &self,
+        f: &Function,
+        mut p: Program,
+        name: &str,
+        passes: &[Box<dyn crate::ir::Pass + Send + Sync>],
+    ) -> Pseudocode {
+        let (candidates, copies) = frame_view::project(f, &mut p);
+        for pass in passes {
+            pass.run(&mut p);
+        }
+        let mut result = self.emit_function(f, &p, name, true);
+        for copy in &copies {
+            if let Some(lines) = result.assembly_to_lines.get(&copy.call) {
+                for &line in lines {
+                    let line = &mut result.lines[line - 1];
+                    line.text.push_str(&format!(
+                        " /* {}-bit write/read at entry_sp{:+} */",
+                        copy.bits, copy.entry_sp_offset
+                    ));
+                }
+            }
+        }
+        result.folded_argument_copies = copies;
+        for row in candidates {
+            if result
+                .ir_to_lines
+                .entry(row.ir.clone())
+                .or_default()
+                .is_empty()
+            {
+                result.omitted_frame.push(row);
+            }
+        }
+        result
+    }
+}
+impl CLike {
+    fn emit_function(&self, f: &Function, p: &Program, name: &str, early: bool) -> Pseudocode {
         let mut counts = BTreeMap::new();
         let mut defs = BTreeMap::new();
         let mut names = BTreeMap::new();
@@ -692,6 +792,7 @@ impl Renderer for CLike {
             ("unknown", args.join(", "), p.convention.as_str())
         };
         let mut w = Writer {
+            compact_return: early && p.blocks.len() == 1,
             lines: vec![],
             defs,
             inline,
@@ -734,12 +835,16 @@ impl Renderer for CLike {
             .flat_map(|region| region.members.iter().copied())
             .collect::<BTreeSet<_>>();
         let mut consumed = BTreeSet::new();
+        let mut fallthrough = BTreeSet::new();
         for (i, b) in p.blocks.iter().enumerate() {
             if consumed.contains(&i) {
                 continue;
             }
             let nodes = &p.blocks[i].nodes;
-            if f.blocks.len() > 1 {
+            if f.blocks.len() > 1
+                && !fallthrough.contains(&i)
+                && !(early && b.address == f.entry && !pred.contains_key(&b.address))
+            {
                 w.line(0, format!("L_{:x}:", b.address), &[])
             }
             let chain = cases(p, i, &counts, &idx, &pred);
@@ -856,6 +961,42 @@ impl Renderer for CLike {
                     .collect::<Vec<_>>();
                 if let [Some(l), Some(r)] = arms.as_slice() {
                     let (lb, rb) = (&p.blocks[*l], &p.blocks[*r]);
+                    if early
+                        && l != r
+                        && !irreducible.contains(&b.address)
+                        && let Some((arm, end, next)) =
+                            [(0, *l, *r), (1, *r, *l)].into_iter().find(|(_, end, _)| {
+                                let block = &p.blocks[*end];
+                                *end > i
+                                    && !consumed.contains(end)
+                                    && !irreducible.contains(&block.address)
+                                    && block.address != f.entry
+                                    && pred.get(&block.address) == Some(&1)
+                                    && block.edges.is_empty()
+                                    && block.nodes.last().is_some_and(|n| {
+                                        matches!(n.kind.as_str(), "return" | "stop")
+                                    })
+                            })
+                    {
+                        w.emit(
+                            1,
+                            n,
+                            if arm == 0 { "if (" } else { "if (!(" },
+                            if arm == 0 { ") {" } else { ")) {" },
+                        );
+                        w.body(&p.blocks[end].nodes, 2);
+                        w.line(1, "}".into(), &[]);
+                        consumed.insert(end);
+                        if (i + 1..p.blocks.len()).find(|j| !consumed.contains(j)) == Some(next)
+                            && pred.get(&p.blocks[next].address) == Some(&1)
+                            && !irreducible.contains(&p.blocks[next].address)
+                        {
+                            fallthrough.insert(next);
+                        } else {
+                            w.line(1, format!("{};", target(&edges[1 - arm])), &[n]);
+                        }
+                        continue;
+                    }
                     let join = |b: &crate::ir::IrBlock| {
                         if b.edges.len() == 1 {
                             b.edges[0].target
@@ -937,6 +1078,8 @@ impl Renderer for CLike {
             ));
         }
         Pseudocode {
+            omitted_frame: vec![],
+            folded_argument_copies: vec![],
             lines: w.lines,
             assembly_to_lines,
             ir_to_lines,

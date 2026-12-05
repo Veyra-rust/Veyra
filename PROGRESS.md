@@ -27,6 +27,8 @@ Veyra can take a compiled function from a file on disk to assembly, a control-fl
 
 ## Verification and distribution
 
+- **Frame and early-return rendering on main.** ARM64 Mach-O `score` renders as a call and return. ARM64e CoreVideo renders its authenticated zero return before non-null dispatch and retains the link-register check and trap. Compiled and assembly fixtures exercise distinct and shared exits, escaped locals, outgoing arguments, partially overwritten saves and path-specific effects. JSON identifies folded expressions and individual omitted frame operations. [Worked examples and limits](docs/MACHO-PSEUDOCODE.md)
+
 - **ARM64 Mach-O calls on main.** Direct calls carry reaching register arguments, a result SSA value when applicable, memory effects and ABI clobbers. A matching scalar DWARF declaration supplies names, widths and return type. Without it, callee reads support inferred slots and forwarded wrapper arguments. The macOS compiler matrix checks values on ARM64 and ARM64e at two optimization levels with and without the companion. The local CoreVideo check follows the helper result to its zero return and preserves authenticated dispatch. [Before and after on score and CoreVideo](docs/CALLS.md) · [Compiled fixtures](tests/call_matrix.py)
 
 - **Correctness.** The v0.1.0 tag passed 31 Rust tests. The ARM milestone passed 33 on Linux, macOS and Windows. The PDB milestone brought the Rust suite to 35 passing tests on Linux, macOS and Windows. It adds regressions for truncated type records and cyclic field lists. The stack parameter tests cover partial writes, the saved return address and caller stack slots. Version 0.2.0 has 37 Rust tests, including a check of the stored SHA-256 identity across a hash-chunk boundary. Graph tests cover a two-entry cycle nested in a natural loop and preservation of both entry labels during decompilation. Coverage includes malformed inputs, range boundaries, database migration, concurrent project opens and deterministic indexing with one and four workers. [Main build and install jobs](https://github.com/speedyfriend433/Veyra/actions/runs/47452152373) · [Regression tests](tests/pipeline.rs)
@@ -60,7 +62,7 @@ Veyra can take a compiled function from a file on disk to assembly, a control-fl
 
 ## Planned order
 
-1. Improve stack-frame cleanup and control-flow structuring following ARM64 call recovery. Compare the frame and branch rendering of `score` and CoreVideo with the assembly, preserving call arguments, memory ordering, zero-path results and authenticated transfers. Continue expanding common instruction and indirect-switch coverage with known-source fixtures.
+1. Extend frame and control-flow recovery beyond verified entry-block ARM64 frame records and single-block terminal arms. Use known-source fixtures for shrink-wrapped prologues and multi-block early exits. Continue expanding common instruction and indirect-switch coverage.
 2. Extend debug and type recovery. Use paired debug and stripped builds to measure how well variable and parameter inference preserves recorded declarations. Extend split DWARF type units and PDB inline records with compiler fixtures.
 3. Remeasure larger and damaged inputs before changing indexing or cache reuse. Extend the reproducible corpus and track the cost of loading, hashing and serializing large layouts separately.
 

@@ -620,6 +620,14 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
                     Expr::unknown("authenticated return", 1),
                 );
                 guard.text = Some(m.into());
+                if matches!(m, "retaa" | "retab") {
+                    let op = if m == "retaa" {
+                        "ptrauth_auth_ia"
+                    } else {
+                        "ptrauth_auth_ib"
+                    };
+                    guard.expr = Expr::op(op, 64, vec![Expr::reg("x30", 64), Expr::reg("sp", 64)]);
+                }
                 n.id = format!("i{:x}_1", i.address);
                 return Some(vec![guard, n]);
             }

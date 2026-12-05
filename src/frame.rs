@@ -3,7 +3,7 @@ use crate::ir::{Expr, IrBlock, Term};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Offset {
+pub(crate) enum Offset {
     Pending,
     Known(i64),
     Unknown,
@@ -17,7 +17,7 @@ impl Offset {
         }
     }
 }
-fn affine(e: &Expr, values: &BTreeMap<String, Offset>, stack: &str) -> Offset {
+pub(crate) fn affine(e: &Expr, values: &BTreeMap<String, Offset>, stack: &str) -> Offset {
     match &e.term {
         Term::Value(v) if v == stack => Offset::Known(0),
         Term::Value(v) => values.get(v).copied().unwrap_or(Offset::Unknown),
@@ -66,35 +66,7 @@ pub fn recover(blocks: &[IrBlock], arch: &str) -> Frame {
         _ => "sp",
     };
     let input = format!("{sp}_in");
-    let mut values = BTreeMap::new();
-    let mut deps = BTreeMap::<String, Vec<usize>>::new();
-    let mut nodes = vec![];
-    for n in blocks.iter().flat_map(|b| &b.nodes) {
-        if let Some(d) = &n.dest {
-            if n.expr.bits == 0 {
-                continue;
-            }
-            values.insert(d.clone(), Offset::Pending);
-            n.expr.walk(&mut |e| {
-                if let Term::Value(v) = &e.term {
-                    deps.entry(v.clone()).or_default().push(nodes.len())
-                }
-            });
-            nodes.push(n);
-        }
-    }
-    let mut queue = (0..nodes.len()).collect::<VecDeque<_>>();
-    while let Some(i) = queue.pop_front() {
-        let n = nodes[i];
-        let d = n.dest.as_ref().unwrap();
-        let v = values[d].join(affine(&n.expr, &values, &input));
-        if values[d] != v {
-            values.insert(d.clone(), v);
-            if let Some(uses) = deps.get(d) {
-                queue.extend(uses)
-            }
-        }
-    }
+    let values = offsets(blocks, &input);
     let mut slots = BTreeMap::new();
     let mut depth = 0;
     for n in blocks.iter().flat_map(|b| &b.nodes) {
@@ -130,4 +102,66 @@ pub fn recover(blocks: &[IrBlock], arch: &str) -> Frame {
         observed_stack_depth: depth,
         slots: slots.into_values().collect(),
     }
+}
+
+pub(crate) fn offsets(blocks: &[IrBlock], input: &str) -> BTreeMap<String, Offset> {
+    let mut values = BTreeMap::new();
+    let mut deps = BTreeMap::<String, Vec<usize>>::new();
+    let mut nodes = vec![];
+    for n in blocks.iter().flat_map(|b| &b.nodes) {
+        if let Some(d) = &n.dest {
+            if n.expr.bits == 0 {
+                continue;
+            }
+            values.insert(d.clone(), Offset::Pending);
+            n.expr.walk(&mut |e| {
+                if let Term::Value(v) = &e.term {
+                    deps.entry(v.clone()).or_default().push(nodes.len())
+                }
+            });
+            nodes.push(n);
+        }
+    }
+    let mut queue = (0..nodes.len()).collect::<VecDeque<_>>();
+    while let Some(i) = queue.pop_front() {
+        let n = nodes[i];
+        let d = n.dest.as_ref().unwrap();
+        let v = values[d].join(affine(&n.expr, &values, input));
+        if values[d] != v {
+            values.insert(d.clone(), v);
+            if let Some(uses) = deps.get(d) {
+                queue.extend(uses)
+            }
+        }
+    }
+    values
+}
+
+pub(crate) fn private_leaf(p: &crate::ir::Program) -> bool {
+    let [block] = p.blocks.as_slice() else {
+        return false;
+    };
+    if !block.nodes.last().is_some_and(|n| n.kind == "return")
+        || !block.edges.is_empty()
+        || block.nodes.iter().any(|n| {
+            !matches!(
+                n.kind.as_str(),
+                "assign" | "store" | "nop" | "guard" | "return"
+            )
+        })
+    {
+        return false;
+    }
+    let offsets = offsets(&p.blocks, "sp_in");
+    block.nodes.iter().all(|n| {
+        let mut safe = true;
+        n.expr.walk(&mut |e| {
+            if let Term::Apply(op, a) = &e.term
+                && matches!(op.as_str(), "load" | "store" | "load_aligned" | "store_aligned") {
+                let bits = if op.starts_with("load") { e.bits } else { a[2].bits };
+                safe &= matches!(affine(&a[1], &offsets, "sp_in"), Offset::Known(off) if i128::from(off) + i128::from(bits.div_ceil(8)) <= 0);
+            }
+        });
+        safe
+    })
 }

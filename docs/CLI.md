@@ -43,6 +43,8 @@ The companion must carry a matching Mach-O UUID or ELF build ID. Source lookup u
 
 ### Follow an ARM64 Mach-O call
 
+Default ARM64 and ARM64e Mach-O pseudocode folds verified frame records and renders eligible terminal arms as early returns. Use `decompile --unoptimized` for detailed output. In JSON, `omitted_frame` explains omitted bookkeeping by instruction and SSA node. `folded_argument_copies` describes input values passed through private stack slots. Both fields are optional. [Before-and-after examples](MACHO-PSEUDOCODE.md)
+
 Use the same `--function` and `--debug-file` arguments with `signature`, `ir` and `decompile`. For a direct ARM64 or ARM64e call, a unique DWARF declaration at the target entry supplies integer and pointer parameter names, widths and return type. Without one, Veyra looks for callee reads of incoming argument registers, including forwarding to a known callee. Inferred signatures can omit unobserved trailing parameters. A gap before an observed parameter has an explicit unknown operand at that position.
 
 In IR JSON, a recovered direct call has a `call` record with `target`, `parameters`, `return_type`, `provenance` and `complete`. The first operand of the `call` expression is the incoming memory state. The remaining operands are arguments in ABI order. `outputs` contains the new memory and tracked caller-saved SSA values. `result_ssa` identifies the architectural result register's definition, or is null for a declared void call. For a narrow recorded result, only the declared low bits represent the source return value. A null `return_type` means the source type is unknown.

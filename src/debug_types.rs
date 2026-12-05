@@ -384,6 +384,8 @@ impl Index {
             target: pc,
             provenance: "DWARF subprogram entry".into(),
             complete: true,
+            register_arguments_only: true,
+            observed_caller_stack: false,
             parameters,
             return_type: Some(return_type),
         })

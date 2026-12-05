@@ -6,7 +6,6 @@ use crate::{
     engine::Engine,
     image::Image,
     ir::{self, Abi},
-    types::Signature,
 };
 use object::{Object, ObjectSection};
 use serde::{Deserialize, Serialize};
@@ -36,6 +35,12 @@ pub struct Prototype {
     /// None means unknown. A recorded void has zero bits.
     pub return_type: Option<Scalar>,
     pub complete: bool,
+    /// A scalar register declaration, or a fully decoded leaf whose memory
+    /// accesses are confined below its incoming SP.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub register_arguments_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observed_caller_stack: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Call {
@@ -80,7 +85,8 @@ fn direct(image: &Image, i: &Instruction, stubs: &BTreeSet<usize>) -> Option<u64
     Some(target)
 }
 
-fn inferred(image: &Image, target: u64, signature: &Signature, abi: &Abi) -> Option<Prototype> {
+fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Option<Prototype> {
+    let signature = &program.signature;
     if signature.parameters.is_empty() {
         return None;
     }
@@ -106,6 +112,12 @@ fn inferred(image: &Image, target: u64, signature: &Signature, abi: &Abi) -> Opt
         parameters,
         return_type: None,
         complete: false,
+        register_arguments_only: crate::frame::private_leaf(program),
+        observed_caller_stack: program
+            .frame
+            .slots
+            .iter()
+            .any(|s| i128::from(s.offset) + i128::from(s.bits.div_ceil(8)) > 0),
         provenance: "callee incoming register use (inferred)".into(),
     })
 }
@@ -199,12 +211,7 @@ impl Recovery<'_> {
                 self.engine.components.lifter.as_ref(),
                 &nested,
             )?;
-            Ok(inferred(
-                &self.engine.image,
-                target,
-                &p.signature,
-                &self.abi,
-            ))
+            Ok(inferred(&self.engine.image, target, &p, &self.abi))
         })();
         self.active.remove(&target);
         crate::analysis::checkpoint()?;

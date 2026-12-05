@@ -1,5 +1,7 @@
 # Following an ARM64 Mach-O call
 
+The call-recovery examples below show the output at `a1abd75`. The subsequent frame and early-return changes simplify the surrounding pseudocode. [Current score and CoreVideo output](MACHO-PSEUDOCODE.md)
+
 Veyra can follow a value from its defining instruction into a direct `bl`, then follow the callee's result through the caller. The examples below compare revision `8ae6100` with the call recovery implementation on the same input files. The excerpts omit frame setup and restoration. Instruction addresses depend on the build.
 
 ## A computed argument and its result

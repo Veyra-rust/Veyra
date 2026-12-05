@@ -112,6 +112,8 @@ def evaluate(p, inputs, memory):
 
 def check(vra, image, opt, companion):
     flags = ("--debug-file", companion) if companion else ()
+    from frame_matrix import compiled
+    compiled(vra, image, flags, opt)
     test_cases = [
         ("score", [8], ("twice", [11]), 29),
         ("score", [MASK], ("twice", [2]), 11),

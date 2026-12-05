@@ -306,7 +306,10 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
             } else {
                 debug_declarations(e, o, Some(a))?
             };
-            match e.function(a, o.budget).and_then(|f| query_ir(e, &f, o)) {
+            match e
+                .function(a, o.budget)
+                .and_then(|f| query_ir(e, &f, o, o.opt))
+            {
                 Ok(p) => {
                     let mut result =
                         json!({"address":a,"recorded":recorded,"inferred":p.signature});
@@ -371,7 +374,11 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                         json!({"instructions":disassembly(e,f.blocks.iter().flat_map(|b|&b.instructions),o)?,"diagnostics":f.diagnostics,"mode":"recursive"})
                     }
                     _ => {
-                        let p = query_ir(e, &f, o)?;
+                        let frame_view = cmd == "decompile"
+                            && o.opt
+                            && e.image.header.format == "MachO"
+                            && matches!(f.arch.as_str(), "arm64" | "arm64e");
+                        let p = query_ir(e, &f, o, o.opt && !frame_view)?;
                         if cmd == "ir" {
                             json!(p)
                         } else {
@@ -398,7 +405,17 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                             {
                                 name = recorded.to_owned();
                             }
-                            let mut output = json!(e.components.renderer.render(&f, &p, &name));
+                            let rendered = if frame_view {
+                                e.components.renderer.render_macho(
+                                    &f,
+                                    p,
+                                    &name,
+                                    &e.components.passes,
+                                )
+                            } else {
+                                e.components.renderer.render(&f, &p, &name)
+                            };
+                            let mut output = json!(rendered);
                             if let Some(declarations) = declarations {
                                 output["recorded_signatures"] = declarations;
                             }
@@ -428,7 +445,12 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
     };
     Ok(result)
 }
-fn query_ir(e: &mut Engine, f: &analysis::Function, o: &Options) -> Result<crate::ir::Program> {
+fn query_ir(
+    e: &mut Engine,
+    f: &analysis::Function,
+    o: &Options,
+    opt: bool,
+) -> Result<crate::ir::Program> {
     let debug = if e.image.header.format == "MachO" && f.arch.starts_with("arm64") {
         o.debug_file
             .as_ref()
@@ -437,7 +459,7 @@ fn query_ir(e: &mut Engine, f: &analysis::Function, o: &Options) -> Result<crate
     } else {
         None
     };
-    e.ir_with_debug(f, o.budget, o.opt, debug.as_ref())
+    e.ir_with_debug(f, o.budget, opt, debug.as_ref())
 }
 fn debug_declarations(e: &Engine, o: &Options, address: Option<u64>) -> Result<Value> {
     if let Some(file) = &o.debug_file

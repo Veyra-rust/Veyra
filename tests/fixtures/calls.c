@@ -23,3 +23,19 @@ LEAF U32 maybe_replace(U32 x, U32 flag, volatile U32 *replacement) {
     if (flag) x = *replacement;
     return twice(x) + 1;
 }
+LEAF U32 address_taken(U32 x) {
+    U32 local = x;
+    put(&local, x + 1);
+    return local + 7;
+}
+LEAF U32 ninth(U32 a, U32 b, U32 c, U32 d, U32 e, U32 f, U32 g, U32 h, U32 i) {
+    return a + i;
+}
+LEAF U32 outgoing(U32 x) {
+    return ninth(x, 2, 3, 4, 5, 6, 7, 8, x) + 1;
+}
+LEAF U32 early_write(U32 flag, U32 *destination) {
+    if (!flag) return twice(3) + 1;
+    put(destination, flag);
+    return *destination + 2;
+}
