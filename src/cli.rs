@@ -223,7 +223,17 @@ pub fn parse(
 }
 pub fn address(e: &Engine, o: &Options, seek: Option<u64>) -> Result<u64> {
     if let Some(v) = &o.at {
-        e.resolve(v)
+        match e.resolve(v) {
+            Err(_) if e.image.header.format == "Pe" && o.debug_file.is_some() => {
+                crate::codeview::Companion::open(
+                    &e.image,
+                    o.debug_file.as_ref().unwrap(),
+                    o.input_mode,
+                )?
+                .resolve(v)
+            }
+            other => other,
+        }
     } else {
         seek.or(e.image.header.entry)
             .or_else(|| e.image.starts.keys().next().copied())
@@ -279,7 +289,26 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
             }
             json!(rows)
         }
-        "disasm" | "decompile" | "cfg" | "ir" | "signature" => {
+        "signature" => {
+            let a = address(e, o, seek)?;
+            let recorded = if e.image.header.kind == "Relocatable" && o.debug_file.is_none() {
+                json!([])
+            } else {
+                debug_declarations(e, o, Some(a))?
+            };
+            match e
+                .function(a, o.budget)
+                .and_then(|f| e.ir(&f, o.budget, o.opt))
+            {
+                Ok(p) => json!({"address":a,"recorded":recorded,"inferred":p.signature}),
+                Err(err) if recorded.as_array().is_some_and(|items| !items.is_empty()) => {
+                    analysis::checkpoint()?;
+                    json!({"address":a,"recorded":recorded,"inferred":null,"diagnostics":[err.to_string()]})
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        "disasm" | "decompile" | "cfg" | "ir" => {
             let a = match o.start_address {
                 Some(start) => start,
                 None => address(e, o, seek)?,
@@ -331,13 +360,27 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                         let p = e.ir(&f, o.budget, o.opt)?;
                         if cmd == "ir" {
                             json!(p)
-                        } else if cmd == "signature" {
-                            json!({"address":a, "inferred":p.signature, "recorded":debug_declarations(e,o,Some(a))?})
                         } else {
-                            let mut output =
-                                json!(e.components.renderer.render(&f, &p, &e.name(a)));
-                            if o.source {
-                                output["recorded_signatures"] = debug_declarations(e, o, Some(a))?;
+                            let declarations = if o.source {
+                                Some(debug_declarations(e, o, Some(a))?)
+                            } else {
+                                None
+                            };
+                            let mut name = e.name(a);
+                            if !e.names.contains_key(&a)
+                                && e.image.name(a).is_none()
+                                && let Some([decl]) = declarations
+                                    .as_ref()
+                                    .and_then(Value::as_array)
+                                    .map(Vec::as_slice)
+                                && decl["address"].as_u64() == Some(a)
+                                && let Some(recorded) = decl["name"].as_str()
+                            {
+                                name = recorded.to_owned();
+                            }
+                            let mut output = json!(e.components.renderer.render(&f, &p, &name));
+                            if let Some(declarations) = declarations {
+                                output["recorded_signatures"] = declarations;
                             }
                             output
                         }
@@ -366,6 +409,12 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
     Ok(result)
 }
 fn debug_declarations(e: &Engine, o: &Options, address: Option<u64>) -> Result<Value> {
+    if let Some(file) = &o.debug_file
+        && e.image.header.format == "Pe"
+    {
+        return crate::codeview::Companion::open(&e.image, file, o.input_mode)?
+            .declarations(address);
+    }
     let companion = o
         .debug_file
         .as_ref()
@@ -390,18 +439,31 @@ fn disassembly<'a>(
     it: impl Iterator<Item = &'a crate::decode::Instruction>,
     o: &Options,
 ) -> Result<Vec<Value>> {
+    let pdb = if let Some(file) = &o.debug_file
+        && e.image.header.format == "Pe"
+    {
+        Some(crate::codeview::Companion::open(
+            &e.image,
+            file,
+            o.input_mode,
+        )?)
+    } else {
+        None
+    };
     let companion = o
         .debug_file
         .as_ref()
+        .filter(|_| pdb.is_none())
         .map(|p| metadata::debug_companion_with_mode(&e.image, p, o.input_mode))
         .transpose()?;
-    let source = if o.source {
+    let source = if o.source && pdb.is_none() {
         Some(metadata::SourceMap::new(
             companion.as_ref().unwrap_or(&e.image),
         )?)
     } else {
         None
     };
+    // PDB line resolution translates the requested VAs and scans each contributing module once.
     let mut out = vec![];
     for i in it {
         let mut row = json!(i);
@@ -417,6 +479,16 @@ fn disassembly<'a>(
             row["source"] = json!(s.location(i.address)?)
         }
         out.push(row)
+    }
+    if let Some(pdb) = pdb {
+        let locations = pdb.locations(out.iter().filter_map(|r| r["address"].as_u64()))?;
+        for row in &mut out {
+            row["source"] = row["address"]
+                .as_u64()
+                .and_then(|va| locations.get(&va))
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
     }
     Ok(out)
 }

@@ -47,7 +47,7 @@ The start is inclusive and the stop is exclusive. JSON includes the instruction 
 | --- | --- |
 | Images | ELF, PE, COFF, thin and universal Mach-O, explicit raw images, checked file and address ranges |
 | Architectures | ARM64, ARM64e, ARM32, Thumb, x86 and x86-64 decoding |
-| Metadata | Headers, mappings, symbols, imports, exports, libraries, relocations, DWARF lines, Mach-O commands, chained fixups, pointer authentication fields, selected Swift and Objective-C records |
+| Metadata | Headers, mappings, symbols, imports, exports, libraries, relocations, DWARF lines, matching native PDB types and source lines on main, Mach-O commands, chained fixups, pointer authentication fields, selected Swift and Objective-C records |
 | Analysis | Recursive and linear decoding, function seeds and direct-call discovery, basic blocks, call and branch references, CFGs, immediate dominators, post-dominators and natural loops |
 | IR and pseudocode | Width-aware scalar operations, register and memory SSA, joins, constant and copy propagation, dead-code elimination, inferred stack slots and ABI parameters, structured conditionals, simple loops and comparison switches |
 | Projects | Transactional SQLite storage, SHA-256 identity, versioned caches, annotations and saved navigation |

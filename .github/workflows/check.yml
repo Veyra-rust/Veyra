@@ -34,6 +34,8 @@ jobs:
       - run: cargo build --release --locked
       - if: runner.os != 'Windows'
         run: python tests/matrix.py --vra target/release/vra --require-linked
+      - if: runner.os == 'Windows'
+        run: python tests/pdb_matrix.py --vra target/release/vra.exe
       - run: cargo bench --locked --bench stages --no-run
       - run: python tests/external_component.py
       - run: python ci/package.py --out dist

@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 import arm_matrix
+import pdb_matrix
 import vector_matrix
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -261,6 +262,7 @@ def main():
                 assert any((i.get("source") or {}).get("line") for i in lines["instructions"])
                 verify_leaf(vra, out, "x86-64", "Elf", 2)
             else:
+                pdb_matrix.verify(vra,args.cc,linker,root)
                 run(linker, "/entry:entry", "/subsystem:console", "/nodefaultlib",
                     f"/out:{out}", objects[TARGETS[4][0]])
                 assert any(s["name"] == "add_three" for s in inspect(vra, "exports", out))

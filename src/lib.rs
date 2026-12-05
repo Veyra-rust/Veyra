@@ -34,6 +34,7 @@ pub mod project;
 pub mod render;
 pub mod shell;
 
+mod codeview;
 pub mod components;
 mod debug_types;
 mod discovery;

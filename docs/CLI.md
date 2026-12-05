@@ -128,3 +128,16 @@ vra --plugin ./metadata.so image-summary ./sample --json
 [Plugin interface](ARCHITECTURE.md#native-metadata-extensions)
 
 In 32-bit ARM images, instruction rows include `arm_mode` and conditional instructions include `predicate`. A range that reaches an ELF literal pool or conflicting mapping stops with `mapped_data` or `conflicting_mode`; `next_address` identifies the first unconsumed byte. Direct ARM/Thumb call references can carry a `target_mode`. Recursive function lookup can use direct-call evidence for a stripped entry. For a linear range in a raw image, choose the starting instruction set with `--arch arm32` or `--arch thumb`.
+
+## Analyze a Windows PDB companion
+
+Supply a matching native PDB using `--debug-file`. For linked PE images Veyra verifies the CodeView GUID and linker age before using the file. These commands use a recorded procedure name even when the executable has no COFF symbols or exports.
+
+```sh
+vra types program.exe --debug-file program.pdb --json
+vra signature program.exe --function score --debug-file program.pdb --json
+vra disasm program.exe --function score --debug-file program.pdb --json
+vra decompile program.exe --function score --debug-file program.pdb --json
+```
+
+A line entry contains the source file, line and available column. If several source locations share an address, the result includes `ambiguous` and a list of candidates. A recorded signature includes parameter types, the variadic marker and available local symbol records. A parameter name can be null when the symbol evidence does not distinguish identically typed parameters. The reader uses the companion path supplied on the command line.
