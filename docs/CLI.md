@@ -153,3 +153,15 @@ vra decompile program.exe --function score --debug-file program.pdb --json
 ```
 
 A line entry contains the source file, line and available column. If several source locations share an address, the result includes `ambiguous` and a list of candidates. A recorded signature includes parameter types, the variadic marker and available local symbol records. A parameter name can be null when the symbol evidence does not distinguish identically typed parameters. The reader uses the companion path supplied on the command line.
+
+## Inspect a truncated ELF executable
+
+On main after v0.2.0, `vra info FILE --json` reports `header.segment_recovery` when it uses the ELF program headers to recover an executable or shared library with an unreadable section table. Warnings identify segment bytes missing from the file. The header's `debug` field and the signature's `recorded` field are null when debug evidence is unavailable.
+
+```sh
+vra headers ./partial.elf --json
+vra segments ./partial.elf --json
+vra disasm ./partial.elf --json
+```
+
+`headers` and `segments` report the values recorded in the surviving headers. `map` and disassembly use only the available file bytes for file offsets and instruction reads. Queries that need missing section or symbol tables return an error.

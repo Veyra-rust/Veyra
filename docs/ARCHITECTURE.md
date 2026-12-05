@@ -129,3 +129,9 @@ Decoded memory operands retain the scale and the register extension as separate 
 For a guarded indirect branch, the analysis follows a bounded sequence of register copies, address materialization, table loads and address arithmetic. It checks which bits the comparison constrains. A comparison against a W register can bound an extended 32-bit index. An X-register index needs evidence about its upper bits. Scaled byte and halfword offsets, signed word offsets and linked absolute pointers share the same read-only range, relocation, target and budget checks as the x86 reader. Every inferred dispatch retains an unresolved edge.
 
 The CFG's `jump_table.encoding` records the entry size in bytes, signedness, multiplier and relative base when present. Repeated destinations preserve the original case order. A known entry that bypasses the guard prevents structured switch rendering. [Compiler fixtures and damaged-table checks](../tests/a64_tables.py)
+
+## Partial ELF recovery
+
+When the normal loader rejects a linked ELF image and the section table is independently unreadable, the recovery path validates the class, version, machine, file type, program header table and load segments. It checks each load segment's address range, alignment, memory size and declared file range. The available file extent bounds instruction reads. The original mapping remains the basis for the project identity, raw header values and segment queries. Relocatable objects require their section layout. [ELF program headers](https://gabi.xinuos.com/elf/07-pheader.html)
+
+AArch64 data endianness governs table values and scalars read from the file. The instruction decoder uses little-endian fetch. AArch32 uses its recorded instruction byte order, including the ELF BE8 flag. [Armv8-A memory model](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Learn%20the%20Architecture/Armv8-A%20memory%20model%20guide.pdf)

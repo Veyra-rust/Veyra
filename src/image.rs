@@ -1,3 +1,4 @@
+pub(crate) mod partial_elf;
 use crate::{Result, bounded};
 use memmap2::{Mmap, MmapMut};
 use object::read::macho::{FatArch, MachHeader, MachOFatFile32, MachOFatFile64};
@@ -29,6 +30,8 @@ pub struct Header {
     pub slices: Vec<Slice>,
     pub flags: String,
     pub debug: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub segment_recovery: bool,
 }
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Section {
@@ -178,6 +181,7 @@ impl Image {
     pub(crate) fn parse(map: Mmap, o: &LoadOptions) -> Result<Self> {
         let mut header = Header {
             format: "Raw".into(),
+            segment_recovery: false,
             kind: "Raw".into(),
             arch: o.arch.clone().unwrap_or_default(),
             bits: 64,
@@ -242,7 +246,14 @@ impl Image {
                     .clone();
             }
             let data = range(&map, header.slice.offset, header.slice.size)?;
-            let f = object::File::parse(data)?;
+            let f = match object::File::parse(data) {
+                Ok(f) => f,
+                Err(error) if header.slices.is_empty() && data.starts_with(b"\x7fELF") => {
+                    let layout = partial_elf::recover(data, o, error)?;
+                    return Self::from_layout(layout, map);
+                }
+                Err(error) => return Err(error.into()),
+            };
             let arm64e = matches!(&f,object::File::MachO64(m) if m.macho_header().cpusubtype(m.endian()).id()==object::macho::CPU_SUBTYPE_ARM64E);
             header.arch = arch(f.architecture(), arm64e);
             if let Some(a) = &o.arch {
@@ -257,6 +268,7 @@ impl Image {
             header.bits = if f.is_64() { 64 } else { 32 };
             header.big_endian = !f.is_little_endian();
             code_big_endian = header.big_endian
+                && f.architecture() != Architecture::Aarch64
                 && !(f.architecture() == Architecture::Arm
                     && matches!(f.flags(), object::FileFlags::Elf{e_flags,..} if e_flags.0 & object::elf::EF_ARM_BE8.0 != 0));
             header.debug = f.has_debug_symbols();
@@ -577,7 +589,16 @@ impl Image {
     pub fn data(&self) -> &[u8] {
         range(&self.map, self.header.slice.offset, self.header.slice.size).expect("validated slice")
     }
+    pub(crate) fn require_sections(&self) -> Result<()> {
+        if self.header.segment_recovery {
+            return Err(
+                "ELF section table unavailable. Use segments or map for recovered mappings.".into(),
+            );
+        }
+        Ok(())
+    }
     pub fn object(&self) -> Result<object::File<'_>> {
+        self.require_sections()?;
         Ok(object::File::parse(self.data())?)
     }
     pub fn bytes(&self, s: &Section) -> &[u8] {

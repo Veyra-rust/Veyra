@@ -10,8 +10,9 @@ use object::{
 };
 use serde_json::{Value, json};
 fn elf<E: FileHeader>(f: &ElfFile<'_, E>) -> Value {
-    let h = f.elf_header();
-    let e = f.endian();
+    elf_header(f.elf_header(), f.endian())
+}
+pub(crate) fn elf_header<E: FileHeader>(h: &E, e: E::Endian) -> Value {
     json!({"machine":h.e_machine(e).0,"type":h.e_type(e).0,"entry":h.e_entry(e).into(),"program_table_offset":h.e_phoff(e).into(),"program_header_count":h.e_phnum(e),"section_table_offset":h.e_shoff(e).into(),"section_count":h.e_shnum(e),"header_size":h.e_ehsize(e),"program_record_size":h.e_phentsize(e),"section_record_size":h.e_shentsize(e)})
 }
 fn mach<M: MachHeader>(f: &MachOFile<'_, M>) -> Result<Value> {

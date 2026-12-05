@@ -291,7 +291,9 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
         }
         "signature" => {
             let a = address(e, o, seek)?;
-            let recorded = if e.image.header.kind == "Relocatable" && o.debug_file.is_none() {
+            let recorded = if e.image.header.segment_recovery && o.debug_file.is_none() {
+                Value::Null
+            } else if e.image.header.kind == "Relocatable" && o.debug_file.is_none() {
                 json!([])
             } else {
                 debug_declarations(e, o, Some(a))?
@@ -530,6 +532,9 @@ pub fn write_query(
     {
         let v = query(e, cmd, o, seek)?;
         return print(w, cmd, v, o);
+    }
+    if matches!(cmd, "symbols" | "sections") {
+        e.image.require_sections()?;
     }
     o.validate_range(cmd)?;
     if o.json {

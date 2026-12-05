@@ -13,9 +13,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-const GRAPH: &str = "cfg-10";
+const GRAPH: &str = "cfg-11";
 const IR: &str = "ir-8";
-const INDEX: &str = "index-5";
+const INDEX: &str = "index-6";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Found {
     pub address: u64,
@@ -87,7 +87,7 @@ impl Engine {
             .transpose()?;
         let cached = project
             .as_ref()
-            .map(|p| p.read("loader-4", &components.revision))
+            .map(|p| p.read("loader-5", &components.revision))
             .transpose()?
             .flatten()
             .and_then(|v| serde_json::from_slice::<crate::image::Layout>(&v).ok());
@@ -99,7 +99,7 @@ impl Engine {
             if let Some(p) = &mut project {
                 p.remember(&i.header)?;
                 p.write(
-                    "loader-4",
+                    "loader-5",
                     &components.revision,
                     &serde_json::to_vec(i.layout())?,
                 )?

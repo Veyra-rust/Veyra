@@ -13,6 +13,7 @@ import tempfile
 import a64_memory
 import a64_tables
 import arm_matrix
+import partial_elf
 import pdb_matrix
 import split_matrix
 import vector_matrix
@@ -289,6 +290,7 @@ def main():
                 verify_stripped_dispatch(vra, args.cc, linker, root)
                 a64_tables.verify(vra, args.cc, linker, root)
                 verify_debug_declarations(vra, args.cc, linker, root)
+                partial_elf.verify(vra, args.cc, linker, root)
                 split_matrix.verify(vra, args.cc, linker, root, args.require_linked)
                 run(linker, "-e", "entry", "-o", out, objects[TARGETS[0][0]])
                 lines = inspect(vra, "disasm", out, "--function", "add_three", "--source")

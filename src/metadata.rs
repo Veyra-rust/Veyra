@@ -74,9 +74,15 @@ fn mach<M: MachHeader>(m: &MachOFile<'_, M>, cmd: &str, offset: u64) -> Result<V
     Ok(json!(rows))
 }
 fn elf_segments<E: FileHeader>(f: &ElfFile<'_, E>, off: u64) -> Result<Value> {
+    elf_program_headers::<E>(f.elf_program_headers(), f.endian(), off)
+}
+pub(crate) fn elf_program_headers<E: FileHeader>(
+    segments: &[E::ProgramHeader],
+    e: E::Endian,
+    off: u64,
+) -> Result<Value> {
     let mut rows = vec![];
-    let e = f.endian();
-    for p in f.elf_program_headers() {
+    for p in segments {
         bounded(rows.len())?;
         rows.push(json!({"kind":format!("{:?}",p.p_type(e)),"address":p.p_vaddr(e).into(),"physical_address":p.p_paddr(e).into(),"size":p.p_memsz(e).into(),
             "file_offset":off.checked_add(p.p_offset(e).into()).ok_or("segment offset overflow")?,"file_size":p.p_filesz(e).into(),"flags":format!("{:?}",p.p_flags(e))}));
@@ -182,8 +188,27 @@ pub trait MetadataParser {
     fn inspect(&self, image: &Image) -> Result<Value>;
 }
 pub fn inspect(image: &Image, command: &str) -> Result<Value> {
+    if image.header.segment_recovery {
+        match command {
+            "headers" | "segments" => {
+                return crate::image::partial_elf::inspect(
+                    image.data(),
+                    image.header.bits,
+                    command,
+                );
+            }
+            "sections" | "symbols" => image.require_sections()?,
+            _ => (),
+        }
+    }
     match command {
-        "info" => return Ok(json!({"header":image.header,"warnings":image.warnings})),
+        "info" => {
+            let mut header = json!(&image.header);
+            if image.header.segment_recovery {
+                header["debug"] = Value::Null;
+            }
+            return Ok(json!({"header":header,"warnings":image.warnings}));
+        }
         "sections" => return Ok(json!(image.sections)),
         "symbols" => return Ok(json!(image.symbols)),
         "metadata" => return runtime(image),

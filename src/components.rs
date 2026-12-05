@@ -64,7 +64,7 @@ impl Components {
             .decoders
             .get(arch)
             .ok_or_else(|| format!("no decoder for {arch}"))?;
-        factory(arch, image.header.big_endian)
+        factory(arch, image.code_big_endian)
     }
     pub fn analyze(&self, image: &Image, entry: u64, limit: usize) -> Result<Function> {
         self.analyze_as(image, entry, limit, decode::architecture(image, entry))
