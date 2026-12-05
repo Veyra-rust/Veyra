@@ -212,10 +212,12 @@ def check_selection(vra, image, debug, arch, native, opt):
             assert any(n["sources"] and n["sources"][0] > site and reads_after(n["expr"])
                        for block in program["blocks"] for n in block["nodes"])
         else:
-            assert call["result_register"] == "d0" and "(y, x)" in line["text"]
+            context = (arch, opt, name, call["result_register"],
+                       [l["text"] for l in lines], [(i["mnemonic"], i["arguments"]) for i in instructions.values()])
+            assert call["result_register"] == "d0" and "(y, x)" in line["text"], context
             result = line["text"].split(" = ")[0].split()[-1]
             subtraction = result + " - x" if old else "x - " + result
-            assert any(subtraction in l["text"] for l in lines), (name, lines)
+            assert any(subtraction in l["text"] for l in lines), context
         for flag in (0, 1, -3):
             args = (a, b, flag) if old else (flag, a, b)
             regs = {f"x{i}": v & ((1 << 64)-1) for i, v in enumerate(args)}
