@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 import a64_memory
+import a64_tables
 import arm_matrix
 import pdb_matrix
 import split_matrix
@@ -286,6 +287,7 @@ def main():
             if tool == "ld.lld":
                 arm_matrix.verify(vra, args.cc, linker, root)
                 verify_stripped_dispatch(vra, args.cc, linker, root)
+                a64_tables.verify(vra, args.cc, linker, root)
                 verify_debug_declarations(vra, args.cc, linker, root)
                 split_matrix.verify(vra, args.cc, linker, root, args.require_linked)
                 run(linker, "-e", "entry", "-o", out, objects[TARGETS[0][0]])

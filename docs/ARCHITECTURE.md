@@ -123,3 +123,9 @@ Frame recovery first computes entry-relative offsets using SSA. Signature infere
 ## AArch64 memory transfers
 
 Decoded memory operands retain the scale and the register extension as separate fields. The lifter extends the index to address width before scaling it. It distinguishes the effective address of the access from the new base in pre- and post-index forms. For a pair load it captures the address before writing the destinations. Each element has its own access width, and a load into the zero register emits an observable read. Supported operations include ordinary integer and FP/SIMD single and paired transfers, literal loads, sign-extending loads and non-temporal pairs. The IR describes successful memory accesses. Atomicity, tag checks, fault delivery and cache hints remain outside this memory model. [Arm A64 instruction reference](https://support.arm.com/documentation/ddi0602/2024-03/SIMD-FP-Instructions/LDP--SIMD-FP---Load-Pair-of-SIMD-FP-registers-)
+
+## AArch64 switch recovery
+
+For a guarded indirect branch, the analysis follows a bounded sequence of register copies, address materialization, table loads and address arithmetic. It checks which bits the comparison constrains. A comparison against a W register can bound an extended 32-bit index. An X-register index needs evidence about its upper bits. Scaled byte and halfword offsets, signed word offsets and linked absolute pointers share the same read-only range, relocation, target and budget checks as the x86 reader. Every inferred dispatch retains an unresolved edge.
+
+The CFG's `jump_table.encoding` records the entry size in bytes, signedness, multiplier and relative base when present. Repeated destinations preserve the original case order. A known entry that bypasses the guard prevents structured switch rendering. [Compiler fixtures and damaged-table checks](../tests/a64_tables.py)

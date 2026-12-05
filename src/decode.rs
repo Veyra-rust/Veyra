@@ -17,6 +17,9 @@ struct RawOperand {
     lanes: u8,
     lane_bits: u8,
     index_extend: u8,
+    reg_extend: u8,
+    reg_shift: u8,
+    shift_amount: u8,
     reg: [c_char; 24],
     base: [c_char; 24],
     index: [c_char; 24],
@@ -61,11 +64,57 @@ pub enum Flow {
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum IndexExtension {
+pub enum RegisterExtension {
     Uxtw,
     Sxtw,
     Sxtx,
     Uxtx,
+    Uxtb,
+    Sxtb,
+    Uxth,
+    Sxth,
+}
+pub type IndexExtension = RegisterExtension;
+
+impl RegisterExtension {
+    fn decode(raw: u8) -> Option<Self> {
+        Some(match raw {
+            1 => Self::Uxtw,
+            2 => Self::Sxtw,
+            3 => Self::Sxtx,
+            4 => Self::Uxtx,
+            5 => Self::Uxtb,
+            6 => Self::Sxtb,
+            7 => Self::Uxth,
+            8 => Self::Sxth,
+            _ => return None,
+        })
+    }
+    pub(crate) fn bits(self) -> u16 {
+        match self {
+            Self::Uxtb | Self::Sxtb => 8,
+            Self::Uxth | Self::Sxth => 16,
+            Self::Uxtw | Self::Sxtw => 32,
+            Self::Uxtx | Self::Sxtx => 64,
+        }
+    }
+    pub(crate) fn signed(self) -> bool {
+        matches!(self, Self::Sxtb | Self::Sxth | Self::Sxtw | Self::Sxtx)
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Shift {
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct RegisterTransform {
+    pub extend: Option<RegisterExtension>,
+    pub shift: Option<Shift>,
+    pub amount: u8,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -96,6 +145,8 @@ pub struct Operand {
     pub modified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrangement: Option<[u8; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<RegisterTransform>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Instruction {
@@ -197,6 +248,17 @@ impl Decoder for Capstone {
                 access: p.access,
                 modified: p.modified != 0,
                 arrangement: (p.lanes != 0).then_some([p.lanes, p.lane_bits]),
+                transform: (p.reg_shift != 0 || p.reg_extend != 0).then(|| RegisterTransform {
+                    extend: RegisterExtension::decode(p.reg_extend),
+                    shift: match p.reg_shift {
+                        1 => Some(Shift::Lsl),
+                        2 => Some(Shift::Lsr),
+                        3 => Some(Shift::Asr),
+                        4 => Some(Shift::Ror),
+                        _ => None,
+                    },
+                    amount: p.shift_amount,
+                }),
                 arg: match p.kind {
                     1 => Arg::Reg {
                         name: string(&p.reg),
@@ -205,13 +267,7 @@ impl Decoder for Capstone {
                     3 => Arg::Mem {
                         base: string(&p.base),
                         index: string(&p.index),
-                        index_extend: match p.index_extend {
-                            1 => Some(IndexExtension::Uxtw),
-                            2 => Some(IndexExtension::Sxtw),
-                            3 => Some(IndexExtension::Sxtx),
-                            4 => Some(IndexExtension::Uxtx),
-                            _ => None,
-                        },
+                        index_extend: RegisterExtension::decode(p.index_extend),
                         scale: p.scale,
                         displacement: p.imm,
                         segment: string(&p.segment),

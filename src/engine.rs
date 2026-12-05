@@ -13,9 +13,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-const GRAPH: &str = "cfg-9";
-const IR: &str = "ir-7";
-const INDEX: &str = "index-4";
+const GRAPH: &str = "cfg-10";
+const IR: &str = "ir-8";
+const INDEX: &str = "index-5";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Found {
     pub address: u64,

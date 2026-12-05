@@ -300,7 +300,7 @@ impl Context<'_> {
             self.read(base)?
         };
         if !index.is_empty() {
-            use crate::decode::IndexExtension::*;
+            use crate::decode::RegisterExtension::*;
             let y = self.read(index)?;
             let y = match index_extend {
                 Some(Sxtw) if y.bits == 32 => Expr::op("sext", self.bits, vec![y]),
@@ -329,7 +329,35 @@ impl Context<'_> {
     }
     fn val(&self, o: &Operand, w: u16, i: &Instruction) -> Option<Expr> {
         Some(match &o.arg {
-            Arg::Reg { name } => self.read(name)?.cast(w),
+            Arg::Reg { name } => {
+                let mut value = self.read(name)?;
+                if let Some(t) = o.transform {
+                    if let Some(ext) = t.extend {
+                        if ext.bits() > value.bits || ext.bits() > w {
+                            return None;
+                        }
+                        value = value.cast(ext.bits());
+                        if ext.signed() && value.bits < w {
+                            value = Expr::op("sext", w, vec![value]);
+                        }
+                    }
+                    value = value.cast(w);
+                    if let Some(shift) = t.shift {
+                        if u16::from(t.amount) >= w {
+                            return None;
+                        }
+                        use crate::decode::Shift::*;
+                        let operator = match shift {
+                            Lsl => "shl",
+                            Lsr => "lshr",
+                            Asr => "ashr",
+                            Ror => "ror",
+                        };
+                        value = Expr::op(operator, w, vec![value, Expr::c(u64::from(t.amount), w)]);
+                    }
+                }
+                value.cast(w)
+            }
             Arg::Imm { value } => Expr::c(*value as u64, w),
             Arg::Mem { .. } => Expr::op(
                 "load",
@@ -617,7 +645,28 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
     if m == "nop" {
         return Some(vec![raw_node(i, 0, "nop", None, Expr::c(0, 0))]);
     }
-    if i.modified || i.relocation.is_some() || ops.iter().any(|o| o.modified) {
+    if i.modified
+        || i.relocation.is_some()
+        || ops.iter().enumerate().any(|(n, o)| {
+            o.modified
+                && !(n > 0
+                    && o.transform.is_some()
+                    && matches!(
+                        m,
+                        "add"
+                            | "adds"
+                            | "sub"
+                            | "subs"
+                            | "cmp"
+                            | "cmn"
+                            | "and"
+                            | "ands"
+                            | "tst"
+                            | "orr"
+                            | "eor"
+                    ))
+        })
+    {
         return None;
     }
     let dst = ops.first()?;
@@ -1174,6 +1223,18 @@ impl Pass for Simplify {
                             "sub" => l.wrapping_sub(r),
                             "mul" => l.wrapping_mul(r),
                             "shl" => l.checked_shl(u32::try_from(r).ok()?).unwrap_or(0),
+                            "ashr" | "ror"
+                                if (1..=64).contains(&e.bits) && r < u64::from(e.bits) =>
+                            {
+                                let pad = 64 - e.bits;
+                                if op == "ashr" {
+                                    (((l << pad) as i64 >> pad) >> r) as u64
+                                } else if r == 0 {
+                                    l
+                                } else {
+                                    (l >> r) | (l << (u64::from(e.bits) - r))
+                                }
+                            }
                             "lshr" => l.checked_shr(u32::try_from(r).ok()?).unwrap_or(0),
                             "and" => l & r,
                             "or" => l | r,

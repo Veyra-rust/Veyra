@@ -59,6 +59,28 @@ static void reg_name(csh h, unsigned id, char out[24]) {
   if (name)
     snprintf(out, 24, "%s", name);
 }
+static uint8_t a64_extend(arm64_extender ext) {
+  switch (ext) {
+  case ARM64_EXT_UXTB: return REA_UXTB;
+  case ARM64_EXT_UXTH: return REA_UXTH;
+  case ARM64_EXT_UXTW: return REA_UXTW;
+  case ARM64_EXT_UXTX: return REA_UXTX;
+  case ARM64_EXT_SXTB: return REA_SXTB;
+  case ARM64_EXT_SXTH: return REA_SXTH;
+  case ARM64_EXT_SXTW: return REA_SXTW;
+  case ARM64_EXT_SXTX: return REA_SXTX;
+  default: return REA_NO_EXT;
+  }
+}
+static uint8_t a64_shift(arm64_shifter shift) {
+  switch (shift) {
+  case ARM64_SFT_LSL: return REA_LSL;
+  case ARM64_SFT_LSR: return REA_LSR;
+  case ARM64_SFT_ASR: return REA_ASR;
+  case ARM64_SFT_ROR: return REA_ROR;
+  default: return REA_SHIFT_NONE;
+  }
+}
 static void operands(rea_decoder *d, rea_instruction *o) {
   cs_detail *detail = d->slot->detail;
   for (unsigned j = 0; j < 8; j++) {
@@ -111,6 +133,13 @@ static void operands(rea_decoder *d, rea_instruction *o) {
       o->modified |= x->writeback;
       if (a.type == ARM64_OP_REG) {
         p->kind = REA_REG;
+        if (!a.vas && a.vector_index < 0 && a.shift.value <= 63 &&
+            (!a.shift.type || a64_shift(a.shift.type)) &&
+            (!a.ext || a64_extend(a.ext))) {
+          p->reg_shift = a64_shift(a.shift.type);
+          p->shift_amount = a.shift.value;
+          p->reg_extend = a64_extend(a.ext);
+        }
         reg_name(d->handle, a.reg, p->reg);
       }
       if (a.type == ARM64_OP_IMM) {

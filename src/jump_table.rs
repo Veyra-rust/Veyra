@@ -1,4 +1,5 @@
-//! Recover candidates from linked, read-only x86 jump tables with an adjacent unsigned guard.
+//! Infer guarded dispatches from linked code and complete read-only table bytes.
+mod aarch64;
 use crate::{
     decode::{Arg, Flow, Instruction},
     image::Image,
@@ -13,8 +14,26 @@ pub struct JumpTable {
     pub selector_address: u64,
     pub selector: String,
     pub guard_bypassed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<TableEncoding>,
     /// Entries in index order, including duplicate case destinations.
     pub targets: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct TableEncoding {
+    pub entry_bytes: u8,
+    pub signed: bool,
+    pub scale: u8,
+    pub relative_base: Option<u64>,
+}
+
+struct Dispatch<'a> {
+    address: u64,
+    encoding: TableEncoding,
+    guard: &'a Instruction,
+    compare: &'a Instruction,
+    selector: &'a str,
 }
 
 fn reg(i: &Instruction, n: usize) -> Option<&str> {
@@ -42,13 +61,24 @@ pub(crate) fn recover(
     budget: usize,
 ) -> Option<JumpTable> {
     if jump.flow != Flow::Jump
-        || jump.mnemonic != "jmp"
         || !clean(jump)
-        || !matches!(image.header.arch.as_str(), "x86" | "x86-64")
         || !matches!(image.header.kind.as_str(), "Executable" | "Dynamic")
     {
         return None;
     }
+    let dispatch = match image.header.arch.as_str() {
+        "arm64" | "arm64e" if jump.mnemonic == "br" => aarch64::dispatch(code, jump)?,
+        "x86" | "x86-64" if jump.mnemonic == "jmp" => x86_dispatch(image, code, jump)?,
+        _ => return None,
+    };
+    read_table(image, jump, extent, budget, dispatch)
+}
+
+fn x86_dispatch<'a>(
+    image: &Image,
+    code: &'a BTreeMap<u64, Instruction>,
+    jump: &'a Instruction,
+) -> Option<Dispatch<'a>> {
     let mut pc = jump.address;
     let mut earlier = code.range(..pc).rev();
     let mut previous = || {
@@ -148,6 +178,38 @@ pub(crate) fn recover(
     } else {
         index
     };
+    let compare = previous()?;
+    if compare.mnemonic != "cmp" || reg(compare, 0)? != selector {
+        return None;
+    }
+    Some(Dispatch {
+        address: table,
+        encoding: TableEncoding {
+            entry_bytes: width as u8,
+            relative_base: relative.then_some(table),
+            signed: relative,
+            scale: 1,
+        },
+        compare,
+        guard,
+        selector,
+    })
+}
+
+fn read_table(
+    image: &Image,
+    jump: &Instruction,
+    extent: Range<u64>,
+    budget: usize,
+    d: Dispatch<'_>,
+) -> Option<JumpTable> {
+    let Dispatch {
+        address: table,
+        encoding,
+        guard,
+        compare,
+        selector,
+    } = d;
     if guard.flow != Flow::Conditional
         || guard
             .target
@@ -155,22 +217,22 @@ pub(crate) fn recover(
     {
         return None;
     }
-    let compare = previous()?;
-    if compare.mnemonic != "cmp" || reg(compare, 0)? != selector {
-        return None;
-    }
     let Arg::Imm { value } = compare.operands.get(1)?.arg else {
         return None;
     };
     let bound = usize::try_from(value).ok()?;
     let count = match guard.mnemonic.as_str() {
-        "ja" => bound.checked_add(1)?,
-        "jae" => bound,
+        "ja" | "b.hi" => bound.checked_add(1)?,
+        "jae" | "b.hs" => bound,
         _ => return None,
     };
     if count == 0 || count > budget.min(4096) {
         return None;
     }
+    if encoding.relative_base.is_none() && image.header.kind != "Executable" {
+        return None;
+    }
+    let width = usize::from(encoding.entry_bytes);
     let size = count.checked_mul(width)?;
     let end = table.checked_add(size as u64)?;
     if image.relocations.range(table..end).next().is_some() {
@@ -189,13 +251,28 @@ pub(crate) fn recover(
         .get(offset..offset.checked_add(size)?)?;
     let mut targets = Vec::with_capacity(count);
     for entry in bytes.chunks_exact(width) {
-        let target = if relative {
-            table.checked_add_signed(i64::from(i32::from_le_bytes(entry.try_into().ok()?)))?
-        } else if width == 4 {
-            u64::from(u32::from_le_bytes(entry.try_into().ok()?))
+        let mut bytes = [0u8; 8];
+        let raw = if image.header.big_endian {
+            bytes[8 - width..].copy_from_slice(entry);
+            u64::from_be_bytes(bytes)
         } else {
-            u64::from_le_bytes(entry.try_into().ok()?)
+            bytes[..width].copy_from_slice(entry);
+            u64::from_le_bytes(bytes)
         };
+        let target = if let Some(base) = encoding.relative_base {
+            let pad = 64 - width * 8;
+            let delta = if encoding.signed {
+                ((raw << pad) as i64) >> pad
+            } else {
+                i64::try_from(raw).ok()?
+            };
+            base.checked_add_signed(delta.checked_mul(i64::from(encoding.scale))?)?
+        } else {
+            raw
+        };
+        if image.header.arch.starts_with("arm64") && target % 4 != 0 {
+            return None;
+        }
         if !extent.contains(&target)
             || image.code(target).is_none()
             || (compare.address..jump.end()).contains(&target)
@@ -210,6 +287,7 @@ pub(crate) fn recover(
         selector_address: compare.address,
         selector: selector.into(),
         guard_bypassed: false,
+        encoding: Some(encoding),
         targets,
     })
 }

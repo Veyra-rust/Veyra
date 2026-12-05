@@ -37,6 +37,20 @@ def execute(ir, initial, memory):
             return ((v[0] ^ sign) - sign) & mask
         if op in ("trunc", "zext"):
             return v[0] & mask
+        if op in ("shl", "lshr", "ashr", "ror"):
+            x, n = v
+            if op == "shl":
+                return (x << n) & mask
+            if op == "lshr":
+                return x >> n
+            if op == "ashr":
+                sign = 1 << (bits - 1)
+                return (((x ^ sign) - sign) >> n) & mask
+            return ((x >> n) | (x << (bits - n))) & mask
+        if op == "sub":
+            return (v[0] - v[1]) & mask
+        if op == "xor":
+            return v[0] ^ v[1]
         if op in ("add", "mul"):
             return (v[0] + v[1] if op == "add" else v[0] * v[1]) & mask
         if op == "abi_return_candidates":
@@ -113,3 +127,16 @@ def verify(vra, cc, root):
     check("read_unsigned", {"x0": base, "x1": offset}, segment(base + 4*offset, 0xdeadbeef, 32),
           0xdeadbeef, [("read", base + 4*offset, 32)])
     print("AArch64 indexed, offset, pre/post-index, pair, literal and discarded reads passed")
+
+    compile_file("a64_alu.s")
+    for a, b, c, d in [(7, 2, 9, 0), (MASK, 0xffff, 0, 0x80000000),
+                       (0x7fffffffffffffff, 0xffffff80, 1, 0xfedcba9876543210)]:
+        sign_byte = ((b & 255) ^ 128) - 128
+        acc = (a + 4 * sign_byte) & MASK
+        word = (c - 2 * (b & 65535)) & 0xffffffff
+        acc ^= ((d >> 13) | (d << 51)) & MASK
+        signed_word = ((d & 0xffffffff) ^ 0x80000000) - 0x80000000
+        word = (word + (signed_word >> 7)) & 0xffffffff
+        check("transformed", {"x0": a, "x1": b, "x2": c, "x3": d},
+              {}, (acc + (word >> 4)) & MASK, [])
+    print("AArch64 scalar register extensions, shifts and rotates passed")
