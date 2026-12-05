@@ -82,19 +82,50 @@ fn stack_parameters(frame: &Frame, abi: &Abi) -> Vec<StackParameter> {
 }
 
 pub(crate) fn signature_with_frame(blocks: &[IrBlock], abi: &Abi, frame: &Frame) -> Signature {
+    // A phi is created for every tracked register at a join. Count an incoming
+    // register only when the merged value is subsequently consumed.
+    let mut users: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for n in blocks
+        .iter()
+        .flat_map(|b| &b.nodes)
+        .filter(|n| n.kind == "phi")
+    {
+        if let (Some(dest), Term::Apply(op, inputs)) = (n.dest.as_deref(), &n.expr.term)
+            && op == "phi"
+        {
+            for input in inputs {
+                if let Term::Value(v) = &input.term {
+                    users.entry(v).or_default().push(dest);
+                }
+            }
+        }
+    }
+    let mut incoming = BTreeMap::<String, Vec<&str>>::new();
+    for &reg in abi.args {
+        let entry = format!("{reg}_in");
+        let mut work = users.get(entry.as_str()).cloned().unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        while let Some(phi) = work.pop() {
+            if seen.insert(phi) {
+                incoming.entry(phi.into()).or_default().push(reg);
+                if let Some(next) = users.get(phi) {
+                    work.extend(next);
+                }
+            }
+        }
+        incoming.insert(entry, vec![reg]);
+    }
     fn visit(
         e: &Expr,
         width: u16,
         addr: bool,
         pc: u64,
-        abi: &Abi,
+        incoming: &BTreeMap<String, Vec<&str>>,
         params: &mut BTreeMap<String, Parameter>,
     ) {
         match &e.term {
             Term::Value(v) => {
-                if let Some(r) = v.strip_suffix("_in")
-                    && abi.args.contains(&r)
-                {
+                for &r in incoming.get(v).into_iter().flatten() {
                     let p = params.entry(r.into()).or_insert_with(|| Parameter {
                         register: r.into(),
                         observed_bits: 0,
@@ -111,7 +142,14 @@ pub(crate) fn signature_with_frame(blocks: &[IrBlock], abi: &Abi, frame: &Frame)
                     let w = if op == "trunc" { e.bits } else { arg.bits };
                     let pointer = (matches!(op.as_str(), "load" | "store") && i == 1)
                         || (addr && matches!(op.as_str(), "add" | "sub") && i == 0);
-                    visit(arg, w, pointer, pc, abi, params);
+                    visit(
+                        arg,
+                        w,
+                        pointer || (addr && op == "trunc"),
+                        pc,
+                        incoming,
+                        params,
+                    );
                 }
             }
             _ => {}
@@ -119,11 +157,31 @@ pub(crate) fn signature_with_frame(blocks: &[IrBlock], abi: &Abi, frame: &Frame)
     }
     let mut params = BTreeMap::new();
     for n in blocks.iter().flat_map(|b| &b.nodes) {
-        if !matches!(
+        if let Some(call) = &n.call
+            && let Term::Apply(_, operands) = &n.expr.term
+        {
+            for arg in &call.prototype.parameters {
+                visit(
+                    &operands[1 + arg.position],
+                    arg.bits,
+                    arg.pointer,
+                    n.sources[0],
+                    &incoming,
+                    &mut params,
+                );
+            }
+        } else if !matches!(
             n.kind.as_str(),
             "return" | "phi" | "opaque" | "call" | "call_if" | "opaque_if"
         ) {
-            visit(&n.expr, n.expr.bits, false, n.sources[0], abi, &mut params);
+            visit(
+                &n.expr,
+                n.expr.bits,
+                false,
+                n.sources[0],
+                &incoming,
+                &mut params,
+            );
         }
     }
     Signature {

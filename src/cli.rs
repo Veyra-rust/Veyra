@@ -306,11 +306,15 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
             } else {
                 debug_declarations(e, o, Some(a))?
             };
-            match e
-                .function(a, o.budget)
-                .and_then(|f| e.ir(&f, o.budget, o.opt))
-            {
-                Ok(p) => json!({"address":a,"recorded":recorded,"inferred":p.signature}),
+            match e.function(a, o.budget).and_then(|f| query_ir(e, &f, o)) {
+                Ok(p) => {
+                    let mut result =
+                        json!({"address":a,"recorded":recorded,"inferred":p.signature});
+                    if let Some(d) = p.declaration {
+                        result["declaration"] = json!(d);
+                    }
+                    result
+                }
                 Err(err) if recorded.as_array().is_some_and(|items| !items.is_empty()) => {
                     analysis::checkpoint()?;
                     json!({"address":a,"recorded":recorded,"inferred":null,"diagnostics":[err.to_string()]})
@@ -367,7 +371,7 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                         json!({"instructions":disassembly(e,f.blocks.iter().flat_map(|b|&b.instructions),o)?,"diagnostics":f.diagnostics,"mode":"recursive"})
                     }
                     _ => {
-                        let p = e.ir(&f, o.budget, o.opt)?;
+                        let p = query_ir(e, &f, o)?;
                         if cmd == "ir" {
                             json!(p)
                         } else {
@@ -376,7 +380,13 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                             } else {
                                 None
                             };
-                            let mut name = e.name(a);
+                            let mut name = if !e.names.contains_key(&a)
+                                && let Some(d) = &p.declaration
+                            {
+                                d.name.clone()
+                            } else {
+                                e.name(a)
+                            };
                             if !e.names.contains_key(&a)
                                 && e.image.name(a).is_none()
                                 && let Some([decl]) = declarations
@@ -417,6 +427,17 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
         }
     };
     Ok(result)
+}
+fn query_ir(e: &mut Engine, f: &analysis::Function, o: &Options) -> Result<crate::ir::Program> {
+    let debug = if e.image.header.format == "MachO" && f.arch.starts_with("arm64") {
+        o.debug_file
+            .as_ref()
+            .map(|p| metadata::debug_companion_with_mode(&e.image, p, o.input_mode))
+            .transpose()?
+    } else {
+        None
+    };
+    e.ir_with_debug(f, o.budget, o.opt, debug.as_ref())
 }
 fn debug_declarations(e: &Engine, o: &Options, address: Option<u64>) -> Result<Value> {
     if let Some(file) = &o.debug_file
@@ -707,6 +728,30 @@ pub fn print(w: &mut impl Write, cmd: &str, mut v: Value, o: &Options) -> Result
         for b in v["blocks"].as_array().into_iter().flatten() {
             writeln!(w, "block {:#x}", b["address"].as_u64().unwrap_or_default())?;
             for n in b["nodes"].as_array().into_iter().flatten() {
+                if let Some(call) = n.get("call") {
+                    let inputs = n["expr"]["args"][1]
+                        .as_array()
+                        .ok_or("missing call operands")?;
+                    let values = inputs
+                        .iter()
+                        .skip(1)
+                        .map(ir_expr)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let result = call["result_ssa"]
+                        .as_str()
+                        .map(|r| format!("{r} = "))
+                        .unwrap_or_default();
+                    writeln!(
+                        w,
+                        "  {}  {result}{}({values})  [memory {}, {}]",
+                        cell("", &n["id"]),
+                        cell("", &call["name"]),
+                        ir_expr(&inputs[0]),
+                        cell("", &call["provenance"])
+                    )?;
+                    continue;
+                }
                 let name = n["dest"]
                     .as_str()
                     .unwrap_or(n["kind"].as_str().unwrap_or("?"));

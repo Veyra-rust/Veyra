@@ -12,6 +12,7 @@ import tempfile
 
 import a64_memory
 import a64_tables
+import call_matrix
 import macho_matrix
 import arm_matrix
 import partial_elf
@@ -214,6 +215,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         macho_matrix.verify(vra, args.cc, root)
+        if sys.platform == "darwin":
+            call_matrix.verify(vra, args.cc, root)
         a64_memory.verify(vra, args.cc, root)
         vector_matrix.verify(vra, args.cc, root)
         # Inspect a licensed third-party object from the decoder installed for this build.

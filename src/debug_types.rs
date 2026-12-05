@@ -14,6 +14,8 @@ struct Record {
     kind: &'static str,
     name: Option<String>,
     type_offset: Option<usize>,
+    #[serde(skip)]
+    has_type: bool,
     byte_size: Option<u64>,
     #[serde(flatten)]
     attributes: BTreeMap<&'static str, Value>,
@@ -44,10 +46,17 @@ struct Budget {
 pub(crate) struct Index {
     records: BTreeMap<usize, Record>,
     selected: Vec<usize>,
+    entry_points: BTreeMap<u64, Vec<usize>>,
 }
 
 impl Index {
     pub fn read(image: &Image, address: Option<u64>) -> Result<Self> {
+        Self::read_linked(image, address, false)
+    }
+    pub(crate) fn call_index(image: &Image) -> Result<Self> {
+        Self::read_linked(image, None, true)
+    }
+    fn read_linked(image: &Image, address: Option<u64>, index_entries: bool) -> Result<Self> {
         let dwarf = dwarf::load(image)?;
         let mut units = dwarf.units();
         let mut index = Self::default();
@@ -57,7 +66,7 @@ impl Index {
             crate::bounded(count)?;
             count += 1;
             let unit = dwarf.unit(header)?;
-            index.read_unit(unit.unit_ref(&dwarf), address, &mut budget)?;
+            index.read_unit(unit.unit_ref(&dwarf), address, index_entries, &mut budget)?;
         }
         Ok(index)
     }
@@ -67,7 +76,7 @@ impl Index {
         let mut budget = Budget::default();
         dwarf::visit_split(image, bytes, |id, unit| {
             let mut index = Self::default();
-            index.read_unit(unit, address, &mut budget)?;
+            index.read_unit(unit, address, false, &mut budget)?;
             let dwo_id = format!("{id:016x}");
             for mut row in index.rows(address) {
                 row["dwo_id"] = json!(dwo_id);
@@ -82,6 +91,7 @@ impl Index {
         &mut self,
         unit: Unit<'_, '_>,
         address: Option<u64>,
+        index_entries: bool,
         budget: &mut Budget,
     ) -> Result<()> {
         let mut parents = Vec::new();
@@ -133,6 +143,18 @@ impl Index {
                         self.selected.push(offset);
                         break;
                     }
+                }
+            }
+            if tag == DW_TAG_subprogram && index_entries {
+                let pc = match entry
+                    .attr_value(DW_AT_entry_pc)
+                    .or_else(|| entry.attr_value(DW_AT_low_pc))
+                {
+                    Some(value) => unit.attr_address(value)?,
+                    None => unit.die_ranges(entry)?.next()?.map(|r| r.begin),
+                };
+                if let Some(pc) = pc {
+                    self.entry_points.entry(pc).or_default().push(offset);
                 }
             }
             self.records.insert(offset, record);
@@ -194,6 +216,7 @@ impl Index {
             offset,
             kind,
             name,
+            has_type: ty.is_some(),
             type_offset: ref_offset(unit, ty),
             byte_size: e.attr_value(DW_AT_byte_size).and_then(|v| v.udata_value()),
             attributes,
@@ -273,10 +296,124 @@ impl Index {
             .collect()
     }
 
+    pub(crate) fn at_entry(
+        &self,
+        pc: u64,
+        abi: &crate::ir::Abi,
+    ) -> Option<crate::calls::Prototype> {
+        let [id] = self.entry_points.get(&pc)?.as_slice() else {
+            return None;
+        };
+        self.prototype(*id, pc, abi)
+    }
+    fn scalar(&self, id: usize) -> Option<crate::calls::Scalar> {
+        let name = self.type_name(id, 0)?;
+        let mut r = self.records.get(&id)?;
+        for _ in 0..32 {
+            match r.kind {
+                "pointer_type" | "reference_type" | "rvalue_reference_type" => {
+                    return Some(crate::calls::Scalar {
+                        name,
+                        bits: 64,
+                        pointer: true,
+                    });
+                }
+                "base_type"
+                    if matches!(
+                        r.attributes.get("encoding")?.as_str()?,
+                        "DW_ATE_boolean"
+                            | "DW_ATE_signed"
+                            | "DW_ATE_signed_char"
+                            | "DW_ATE_unsigned"
+                            | "DW_ATE_unsigned_char"
+                    ) =>
+                {
+                    let bytes = r.byte_size?;
+                    if !matches!(bytes, 1 | 2 | 4 | 8) {
+                        return None;
+                    }
+                    return Some(crate::calls::Scalar {
+                        name,
+                        bits: (8 * bytes) as u16,
+                        pointer: false,
+                    });
+                }
+                "typedef" | "const_type" | "restrict_type" | "volatile_type"
+                | "enumeration_type" => r = self.records.get(&r.type_offset?)?,
+                _ => return None,
+            }
+        }
+        None
+    }
+    fn prototype(
+        &self,
+        id: usize,
+        pc: u64,
+        abi: &crate::ir::Abi,
+    ) -> Option<crate::calls::Prototype> {
+        let chain = self.lineage(id);
+        let name = chain.iter().find_map(|r| r.name.clone())?;
+        let return_type = match chain.iter().find_map(|r| r.type_offset) {
+            Some(id) => self.scalar(id)?,
+            None if chain.iter().all(|r| !r.has_type) => crate::calls::Scalar {
+                name: "void".into(),
+                bits: 0,
+                pointer: false,
+            },
+            None => return None,
+        };
+        let (formals, variadic) = self.formals(&chain);
+        if variadic || formals.len() > abi.args.len() {
+            return None;
+        }
+        let mut parameters = Vec::with_capacity(formals.len());
+        for (position, child) in formals.into_iter().enumerate() {
+            let chain = self.lineage(child.offset);
+            let ty = self.scalar(chain.iter().find_map(|r| r.type_offset)?)?;
+            parameters.push(crate::calls::Argument {
+                position,
+                register: abi.args[position].to_string(),
+                bits: ty.bits,
+                pointer: ty.pointer,
+                name: chain.iter().find_map(|r| r.name.clone()),
+                type_name: Some(ty.name),
+            });
+        }
+        Some(crate::calls::Prototype {
+            name,
+            target: pc,
+            provenance: "DWARF subprogram entry".into(),
+            complete: true,
+            parameters,
+            return_type: Some(return_type),
+        })
+    }
+
     fn declared_value(&self, chain: &[&Record]) -> Value {
         let ty = chain.iter().find_map(|r| r.type_offset);
         json!({"name":chain.iter().find_map(|r| r.name.as_ref()),"type_offset":ty,
             "type_name":ty.and_then(|id| self.type_name(id,0))})
+    }
+
+    fn formals<'a>(&'a self, chain: &[&Record]) -> (Vec<&'a Record>, bool) {
+        // Optimized concrete DIEs can omit unused formals. Retain their slots
+        // from the abstract origin or specification when it is more complete.
+        let mut formals = vec![];
+        let mut variadic = false;
+        for r in chain {
+            let mut candidates = vec![];
+            for child in r.children.iter().filter_map(|id| self.records.get(id)) {
+                match child.kind {
+                    "formal_parameter" => candidates.push(child),
+                    "unspecified_parameters" => variadic = true,
+                    _ => {}
+                }
+            }
+            if candidates.len() > formals.len() {
+                formals = candidates;
+            }
+        }
+        (formals, variadic)
     }
 
     fn signatures(&self) -> Vec<Value> {
@@ -285,29 +422,13 @@ impl Index {
             .map(|&id| {
                 let chain = self.lineage(id);
                 let mut item = self.declared_value(&chain);
-                let has_params = |r: &&Record| {
-                    r.children.iter().any(|id| {
-                        self.records.get(id).is_some_and(|c| {
-                            matches!(c.kind, "formal_parameter" | "unspecified_parameters")
-                        })
-                    })
-                };
-                let params = chain
-                    .iter()
-                    .copied()
-                    .find(has_params)
+                let (formals, variadic) = self.formals(&chain);
+                let params = formals
                     .into_iter()
-                    .flat_map(|r| &r.children)
-                    .filter_map(|id| self.records.get(id))
-                    .filter(|r| r.kind == "formal_parameter")
                     .map(|r| self.declared_value(&self.lineage(r.offset)))
                     .collect::<Vec<_>>();
                 item["parameters"] = json!(params);
-                item["variadic"] = json!(chain.iter().flat_map(|r| &r.children).any(|id| {
-                    self.records
-                        .get(id)
-                        .is_some_and(|c| c.kind == "unspecified_parameters")
-                }));
+                item["variadic"] = json!(variadic);
                 item["offset"] = json!(id);
                 item["provenance"] = json!("DWARF subprogram address range");
                 item

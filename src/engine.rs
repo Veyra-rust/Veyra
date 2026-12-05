@@ -18,7 +18,7 @@ const GRAPH: &str = if cfg!(feature = "legacy-capstone") {
 } else {
     "cfg-13-opstone"
 };
-const IR: &str = "ir-8";
+const IR: &str = "ir-9";
 const INDEX: &str = "index-6";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Found {
@@ -244,15 +244,33 @@ impl Engine {
         Ok(f)
     }
     pub fn ir(&mut self, f: &Function, limit: usize, opt: bool) -> Result<Program> {
-        let key = format!("{:x}/{}/{limit}/{opt}/{GRAPH}", f.entry, f.arch);
+        self.ir_with_debug(f, limit, opt, None)
+    }
+    pub(crate) fn ir_with_debug(
+        &mut self,
+        f: &Function,
+        limit: usize,
+        opt: bool,
+        debug: Option<&Image>,
+    ) -> Result<Program> {
+        let identity = if self.project.is_some() {
+            debug.map_or("embedded", Image::digest)
+        } else {
+            ""
+        };
+        let key = format!("{:x}/{}/{limit}/{opt}/{GRAPH}/{identity}", f.entry, f.arch);
         if let Some(p) = self.cached(IR, &key)? {
             return Ok(p);
         }
-        let mut p = ir::lift_with_abi(
-            f,
-            (self.components.convention)(&f.arch, &self.image.header.format),
-            self.components.lifter.as_ref(),
-        )?;
+        let abi = (self.components.convention)(&f.arch, &self.image.header.format);
+        let interfaces = if self.image.header.format == "MachO"
+            && matches!(f.arch.as_str(), "arm64" | "arm64e")
+        {
+            crate::calls::recover(self, f, limit, debug, abi)?
+        } else {
+            Default::default()
+        };
+        let mut p = ir::lift_with_calls(f, abi, self.components.lifter.as_ref(), &interfaces)?;
         if opt {
             for pass in &self.components.passes {
                 pass.run(&mut p)

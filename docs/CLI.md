@@ -16,6 +16,7 @@ Use `vra COMMAND FILE [OPTIONS]` for a one-shot query. `vra open [FILE]` enters 
 | disasm | Reachable instructions of the selected function. Either address bound or `--linear` selects sequential decoding. `--source` adds DWARF locations |
 | cfg, callgraph, xrefs | Blocks, typed edges, immediate dominators, natural loops, call sites and references to a symbol or address |
 | ir | Typed SSA and frame recovery. `--unoptimized` preserves the initial SSA form |
+| signature | Recorded declarations and inferred parameter evidence. ARM64 Mach-O also reports the scalar declaration selected for lifting when one matches the entry |
 | decompile | C-like pseudocode. JSON includes provenance for every rendered line and reverse indexes |
 | annotations | Saved names and comments for this image and load configuration |
 
@@ -39,6 +40,14 @@ vra disasm ./program --function main --debug-file ./program.dSYM/Contents/Resour
 Mach-O commands report slice selection, load-command fields and export provenance. The worked examples include a universal object and an ARM64e dylib. [Mach-O inspection and regression examples](MACHO.md)
 
 The companion must carry a matching Mach-O UUID or ELF build ID. Source lookup uses linked virtual addresses. A missing line-table entry appears as null.
+
+### Follow an ARM64 Mach-O call
+
+Use the same `--function` and `--debug-file` arguments with `signature`, `ir` and `decompile`. For a direct ARM64 or ARM64e call, a unique DWARF declaration at the target entry supplies integer and pointer parameter names, widths and return type. Without one, Veyra looks for callee reads of incoming argument registers, including forwarding to a known callee. Inferred signatures can omit unobserved trailing parameters. A gap before an observed parameter has an explicit unknown operand at that position.
+
+In IR JSON, a recovered direct call has a `call` record with `target`, `parameters`, `return_type`, `provenance` and `complete`. The first operand of the `call` expression is the incoming memory state. The remaining operands are arguments in ABI order. `outputs` contains the new memory and tracked caller-saved SSA values. `result_ssa` identifies the architectural result register's definition, or is null for a declared void call. For a narrow recorded result, only the declared low bits represent the source return value. A null `return_type` means the source type is unknown.
+
+This recovery covers up to eight integer or pointer register parameters. Variadic, aggregate, floating-point and stack-passed declarations can still be inspected through `signature` and use machine evidence where available. Indirect calls, import stubs and direct targets without evidence retain their conservative state effect. Callee inspection is bounded to four levels, 128 functions and 16,384 instructions per query. The SQLite IR cache distinguishes matching companion contents from analysis using only the binary. [Worked call examples](CALLS.md)
 
 ### Disassemble an address range
 

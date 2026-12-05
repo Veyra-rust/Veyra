@@ -70,6 +70,8 @@ struct Writer<'a> {
     inline: BTreeSet<&'a str>,
     names: BTreeMap<u64, String>,
     effects: BTreeMap<String, String>,
+    narrow_values: BTreeMap<String, (u16, String)>,
+    used_results: BTreeSet<String>,
     slots: BTreeMap<(String, bool), String>,
 }
 impl<'nodes> Writer<'nodes> {
@@ -140,6 +142,38 @@ impl<'nodes> Writer<'nodes> {
                         }
                         return format!("({a} {cmp} {b})");
                     }
+                }
+                if op == "trunc"
+                    && let [input] = args.as_slice()
+                {
+                    let inner = match &input.term {
+                        Term::Value(v) if self.inline.contains(v.as_str()) => {
+                            self.defs.get(v.as_str()).map(|&n| (&n.expr, Some(n)))
+                        }
+                        _ => Some((input, None)),
+                    };
+                    if let Some((
+                        Expr {
+                            term: Term::Apply(ext, values),
+                            ..
+                        },
+                        def,
+                    )) = inner
+                        && ext == "zext"
+                        && let [low] = values.as_slice()
+                        && low.bits == e.bits
+                    {
+                        from.extend(def);
+                        return self.expr(low, from);
+                    }
+                }
+                if op == "trunc"
+                    && let [arg] = args.as_slice()
+                    && let Term::Value(v) = &arg.term
+                    && let Some((bits, name)) = self.narrow_values.get(v)
+                    && *bits == e.bits
+                {
+                    return name.clone();
                 }
                 let a = args.iter().map(|x| self.expr(x, from)).collect::<Vec<_>>();
                 let bin = match op.as_str() {
@@ -228,6 +262,12 @@ impl<'nodes> Writer<'nodes> {
                         &after,
                     )
                 }
+                "return" if matches!(&n.expr.term,Term::Apply(op,_) if op=="void") => {
+                    self.line(indent, "return;".into(), &[n])
+                }
+                "return" if n.text.as_deref() == Some("DWARF return type") => {
+                    self.emit(indent, n, "return ", ";")
+                }
                 "return" => self.emit(indent, n, "return ", "; /* inferred return register */"),
                 "store" | "read" => self.emit(indent, n, "", ";"),
                 "opaque_if" | "call_if" => {
@@ -260,6 +300,66 @@ impl<'nodes> Writer<'nodes> {
                     ),
                     &[n],
                 ),
+                "call" if n.call.is_some() => {
+                    let call = n.call.as_ref().unwrap();
+                    let Term::Apply(_, operands) = &n.expr.term else {
+                        unreachable!()
+                    };
+                    let proto = &call.prototype;
+                    let mut from = vec![n];
+                    let mut args = vec![];
+                    for (pos, arg) in operands.iter().skip(1).enumerate() {
+                        let mut value = self.expr(arg, &mut from);
+                        arg.walk(&mut |v| {
+                            if let Term::Value(ssa) = &v.term
+                                && let Some(def) = self.defs.get(ssa.as_str())
+                            {
+                                from.push(*def)
+                            }
+                        });
+                        if proto.complete
+                            && let Some(param) = proto.parameters.get(pos)
+                            && let Some(name) = &param.name
+                        {
+                            value = format!(
+                                "/* {} {} */ {value}",
+                                safe_text(param.type_name.as_deref().unwrap_or("unknown")),
+                                safe_text(name)
+                            );
+                        }
+                        args.push(value);
+                    }
+                    let result = if call
+                        .result_ssa
+                        .as_ref()
+                        .is_some_and(|v| self.used_results.contains(v))
+                    {
+                        format!(
+                            "{} result_{} = ",
+                            proto
+                                .return_type
+                                .as_ref()
+                                .map_or("u64", |t| t.name.as_str()),
+                            n.id
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let evidence = if proto.complete {
+                        ""
+                    } else {
+                        " /* inferred arguments */"
+                    };
+                    self.line(
+                        indent,
+                        format!(
+                            "{result}{}({});{evidence}",
+                            ident(&proto.name),
+                            args.join(", ")
+                        ),
+                        &from,
+                    );
+                }
                 "call" => {
                     let t = n.text.as_deref().unwrap_or("");
                     let name = t
@@ -467,10 +567,32 @@ impl Renderer for CLike {
             }
         }
         let mut effects = BTreeMap::new();
+        let mut narrow_values = BTreeMap::new();
+        let mut used_results = BTreeSet::new();
         for n in p.blocks.iter().flat_map(|b| &b.nodes) {
             for dest in &n.outputs {
                 if let Some(reg) = dest.strip_suffix(&format!("_{}", n.id)) {
-                    effects.insert(dest.clone(), format!("after_{}.{reg}", n.id));
+                    let value = if let Some(call) = &n.call {
+                        if call.result_ssa.as_ref() == Some(dest) {
+                            if counts.contains_key(dest) {
+                                used_results.insert(dest.clone());
+                            }
+                            let name = format!("result_{}", n.id);
+                            if let Some(ty) = &call.prototype.return_type
+                                && ty.bits < 64
+                            {
+                                narrow_values.insert(dest.clone(), (ty.bits, name.clone()));
+                                format!("abi_x0_from_low{}({name})", ty.bits)
+                            } else {
+                                name
+                            }
+                        } else {
+                            format!("clobbered_{}_{reg}", n.id)
+                        }
+                    } else {
+                        format!("after_{}.{reg}", n.id)
+                    };
+                    effects.insert(dest.clone(), value);
                 }
             }
         }
@@ -516,6 +638,59 @@ impl Renderer for CLike {
                 }
             }
         }
+        let (result_ty, args, source) = if let Some(d) = &p.declaration {
+            let mut args = vec![];
+            for p in &d.parameters {
+                let name = p
+                    .name
+                    .as_deref()
+                    .map(ident)
+                    .unwrap_or_else(|| format!("arg{}", p.position));
+                let ssa = format!("{}_in", p.register);
+                if p.bits < 64 {
+                    narrow_values.insert(ssa.clone(), (p.bits, name.clone()));
+                    effects.insert(
+                        ssa,
+                        format!("abi_{}_from_low{}({name})", p.register, p.bits),
+                    );
+                } else {
+                    effects.insert(ssa, name.clone());
+                }
+                args.push(format!(
+                    "{} {name}",
+                    p.type_name.as_deref().unwrap_or("unknown")
+                ));
+            }
+            (
+                d.return_type
+                    .as_ref()
+                    .map_or("unknown", |t| t.name.as_str()),
+                args.join(", "),
+                d.provenance.as_str(),
+            )
+        } else {
+            let mut args = vec![];
+            for arg in &p.signature.parameters {
+                if f.arch.starts_with("arm64")
+                    && let Some(slot) = arg
+                        .register
+                        .strip_prefix('x')
+                        .and_then(|s| s.parse::<usize>().ok())
+                    && slot < 8
+                {
+                    while args.len() < slot {
+                        args.push(format!("unknown arg{}", args.len()));
+                    }
+                }
+                let ty = if arg.address_operand {
+                    "ptr".into()
+                } else {
+                    ty(arg.observed_bits)
+                };
+                args.push(format!("{ty} {}_in", arg.register));
+            }
+            ("unknown", args.join(", "), p.convention.as_str())
+        };
         let mut w = Writer {
             lines: vec![],
             defs,
@@ -523,27 +698,12 @@ impl Renderer for CLike {
             names,
             effects,
             slots,
+            narrow_values,
+            used_results,
         };
-        let args = p
-            .signature
-            .parameters
-            .iter()
-            .map(|arg| {
-                format!(
-                    "{} {}_in",
-                    if arg.address_operand {
-                        "ptr".into()
-                    } else {
-                        ty(arg.observed_bits)
-                    },
-                    arg.register
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
         w.line(
             0,
-            format!("unknown {}({args}) {{ /* {} */", ident(name), p.convention),
+            format!("{result_ty} {}({args}) {{ /* {source} */", ident(name)),
             &[],
         );
         for (name, (bits, off)) in declarations {

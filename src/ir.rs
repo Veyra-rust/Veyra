@@ -72,6 +72,8 @@ fn mask(w: u16) -> u64 {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<crate::calls::Call>,
     pub id: String,
     pub sources: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -93,6 +95,8 @@ pub struct IrBlock {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Program {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<crate::calls::Prototype>,
     pub entry: u64,
     pub convention: String,
     pub signature: crate::types::Signature,
@@ -371,6 +375,7 @@ impl Context<'_> {
 }
 fn raw_node(i: &Instruction, n: usize, kind: &str, dest: Option<String>, expr: Expr) -> Node {
     Node {
+        call: None,
         id: format!("i{:x}_{n}", i.address),
         sources: vec![i.address],
         origins: vec![],
@@ -674,6 +679,7 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
                             | "tst"
                             | "orr"
                             | "eor"
+                            | "lsl"
                     ))
         })
     {
@@ -731,6 +737,22 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
     }
     let mut flags = None;
     let value = match m {
+        "lsl"
+            if c.arch.starts_with("arm64")
+                && ops.len() == 2
+                && ops[1].transform.is_some_and(|t| {
+                    matches!(t.shift, Some(crate::decode::Shift::Lsl)) && t.extend.is_none()
+                }) =>
+        {
+            read(1)?
+        }
+        "lsl"
+            if c.arch.starts_with("arm64")
+                && ops.len() == 3
+                && matches!(ops[2].arg,Arg::Imm{value} if (0..i64::from(width)).contains(&value)) =>
+        {
+            Expr::op("shl", width, vec![read(1)?, read(2)?])
+        }
         "mov" | "movabs" | "movz" if ops.len() == 2 => read(1)?,
         "movzx" | "movsx" | "movsxd" if c.x86() && ops.len() == 2 => {
             let w = ops[1].width;
@@ -890,6 +912,30 @@ pub fn lift(f: &Function, format: &str, lifter: &dyn Lifter) -> Result<Program> 
     lift_with_abi(f, Abi::select(&f.arch, format), lifter)
 }
 pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Program> {
+    lift_with_calls(f, abi, lifter, &Default::default())
+}
+fn apply_call_interface(n: &mut Node, proto: &crate::calls::Prototype, abi: Abi, bits: u16) {
+    let mut operands = vec![Expr::reg("memory", 0)];
+    for arg in &proto.parameters {
+        while operands.len() <= arg.position {
+            operands.push(Expr::unknown("unobserved argument slot", bits));
+        }
+        operands.push(Expr::reg(&arg.register, bits).cast(arg.bits));
+    }
+    n.expr = Expr::op("call", 0, operands);
+    let has_result = proto.return_type.as_ref().is_none_or(|ty| ty.bits != 0);
+    n.call = Some(crate::calls::Call {
+        prototype: proto.clone(),
+        result_register: has_result.then(|| abi.ret.to_owned()),
+        result_ssa: has_result.then(|| version(abi.ret, &n.id)),
+    });
+}
+pub(crate) fn lift_with_calls(
+    f: &Function,
+    abi: Abi,
+    lifter: &dyn Lifter,
+    interfaces: &crate::calls::Interfaces,
+) -> Result<Program> {
     let bits = if f.arch.contains("64") { 64 } else { 32 };
     let mut registers = BTreeMap::new();
     let mut slots = BTreeSet::new();
@@ -919,11 +965,29 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
                     });
                 }
             }
-            for n in lifter.lift(
+            for mut n in lifter.lift(
                 i,
                 i.arm_mode.and_then(|m| m.arch()).unwrap_or(&f.arch),
                 &abi,
             ) {
+                if n.kind == "call"
+                    && let Some(proto) = interfaces.sites.get(&i.address)
+                {
+                    apply_call_interface(&mut n, proto, abi, bits);
+                }
+                if n.kind == "return"
+                    && let Some(ty) = interfaces
+                        .declaration
+                        .as_ref()
+                        .and_then(|d| d.return_type.as_ref())
+                {
+                    n.expr = if ty.bits == 0 {
+                        Expr::op("void", 0, vec![])
+                    } else {
+                        n.expr.cast(ty.bits)
+                    };
+                    n.text = Some("DWARF return type".into());
+                }
                 n.expr.walk(&mut |e| {
                     if let Term::Register(s) = &e.term {
                         registers.insert(s.clone(), e.bits);
@@ -946,10 +1010,11 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
     } else {
         "xmm0"
     };
-    if blocks
-        .iter()
-        .flat_map(|b| &b.nodes)
-        .any(|n| n.dest.as_deref() == Some(vector_result))
+    if interfaces.declaration.is_none()
+        && blocks
+            .iter()
+            .flat_map(|b| &b.nodes)
+            .any(|n| n.dest.as_deref() == Some(vector_result))
     {
         for ret in blocks
             .iter_mut()
@@ -1014,7 +1079,6 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
         }
         value
     }
-    let mut args = BTreeSet::new();
     for b in &mut blocks {
         checkpoint()?;
         let mut state = BTreeMap::new();
@@ -1041,6 +1105,7 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
                     });
                 }
                 phis.push(Node {
+                    call: None,
                     id: dest.clone(),
                     sources: vec![b.address],
                     origins: vec![],
@@ -1063,19 +1128,21 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
             resolve(&mut n.expr, &state);
             if matches!(n.kind.as_str(), "opaque" | "opaque_if" | "call" | "call_if") {
                 // Explicit state snapshot and fresh definitions prevent propagation across unknown effects.
-                let inputs = registers
-                    .iter()
-                    .map(|(r, &w)| Expr {
-                        bits: w,
-                        term: Term::Value(state[r].clone()),
-                    })
-                    .collect();
-                let before = Expr::op("machine_state", 0, inputs);
-                n.expr = if matches!(n.kind.as_str(), "opaque_if" | "call_if") {
-                    Expr::op("guarded_effect", 0, vec![n.expr.clone(), before])
-                } else {
-                    before
-                };
+                if n.call.is_none() {
+                    let inputs = registers
+                        .iter()
+                        .map(|(r, &w)| Expr {
+                            bits: w,
+                            term: Term::Value(state[r].clone()),
+                        })
+                        .collect();
+                    let before = Expr::op("machine_state", 0, inputs);
+                    n.expr = if matches!(n.kind.as_str(), "opaque_if" | "call_if") {
+                        Expr::op("guarded_effect", 0, vec![n.expr.clone(), before])
+                    } else {
+                        before
+                    };
+                }
                 for r in registers.keys() {
                     if !output(n, r, &abi) {
                         continue;
@@ -1083,16 +1150,6 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
                     state.insert(r.clone(), version(r, &n.id));
                     n.outputs.push(version(r, &n.id));
                 }
-            } else {
-                n.expr.walk(&mut |e| {
-                    if let Term::Value(s) = &e.term
-                        && let Some(r) = s.strip_suffix("_in")
-                        && abi.args.contains(&r)
-                        && n.kind != "return"
-                    {
-                        args.insert(r.to_owned());
-                    }
-                });
             }
             if let Some(r) = &mut n.dest {
                 let v = version(r, &n.id);
@@ -1106,16 +1163,16 @@ pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Prog
     let frame = crate::frame::recover(&blocks, &f.arch);
     let signature = crate::types::signature_with_frame(&blocks, &abi, &frame);
     Ok(Program {
+        declaration: interfaces.declaration.clone(),
         entry: f.entry,
         frame,
+        arguments: signature
+            .parameters
+            .iter()
+            .map(|p| p.register.clone())
+            .collect(),
         signature,
         convention: format!("{} (inferred)", abi.name),
-        arguments: abi
-            .args
-            .iter()
-            .filter(|r| args.contains(**r))
-            .map(|r| (*r).into())
-            .collect(),
         stack_accesses: slots.into_iter().collect(),
         blocks,
         eliminated: BTreeMap::new(),
@@ -1368,6 +1425,65 @@ pub fn optimize(p: &mut Program) {
 pub struct NormalizeFlow;
 impl Pass for NormalizeFlow {
     fn run(&self, p: &mut Program) {
+        // A full-width equality on the only edge entering a return block
+        // determines that same SSA value even across the epilogue.
+        let mut incoming = BTreeMap::<u64, usize>::new();
+        let mut facts = BTreeMap::new();
+        for block in &p.blocks {
+            for e in &block.edges {
+                if let Some(t) = e.target.filter(|_| e.local) {
+                    *incoming.entry(t).or_default() += 1;
+                }
+            }
+            let Some(branch) = block.nodes.last().filter(|n| n.kind == "branch") else {
+                continue;
+            };
+            let Term::Apply(test, operands) = &branch.expr.term else {
+                continue;
+            };
+            let [value, zero] = operands.as_slice() else {
+                continue;
+            };
+            if !matches!(value.term, Term::Value(_))
+                || zero.term != Term::Constant(0)
+                || value.bits != zero.bits
+            {
+                continue;
+            }
+            let edge = match test.as_str() {
+                "eq" => "taken",
+                "ne" => "fallthrough",
+                _ => continue,
+            };
+            if let Some(to) = block
+                .edges
+                .iter()
+                .find(|e| e.local && e.kind == edge)
+                .and_then(|e| e.target)
+            {
+                facts.insert(
+                    to,
+                    (value.clone(), branch.id.clone(), branch.sources.clone()),
+                );
+            }
+        }
+        for block in &mut p.blocks {
+            if block.address == p.entry || incoming.get(&block.address) != Some(&1) {
+                continue;
+            }
+            if let Some((v, id, sites)) = facts.get(&block.address)
+                && let Some(ret) = block
+                    .nodes
+                    .last_mut()
+                    .filter(|n| n.kind == "return" && n.expr == *v)
+            {
+                ret.expr = Expr::c(0, v.bits);
+                ret.sources.extend(sites);
+                ret.sources.sort_unstable();
+                ret.sources.dedup();
+                ret.origins.push(id.clone());
+            }
+        }
         for block in &mut p.blocks {
             if block.edges.len() != 2 {
                 continue;

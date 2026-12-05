@@ -1,0 +1,215 @@
+//! Register call interfaces for direct AArch64 Mach-O calls.
+use crate::{
+    Result,
+    analysis::Function,
+    decode::Instruction,
+    engine::Engine,
+    image::Image,
+    ir::{self, Abi},
+    types::Signature,
+};
+use object::{Object, ObjectSection};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Scalar {
+    pub name: String,
+    pub bits: u16,
+    pub pointer: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Argument {
+    pub position: usize,
+    pub register: String,
+    pub bits: u16,
+    pub pointer: bool,
+    pub name: Option<String>,
+    pub type_name: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Prototype {
+    pub name: String,
+    pub target: u64,
+    pub provenance: String,
+    pub parameters: Vec<Argument>,
+    /// None means unknown. A recorded void has zero bits.
+    pub return_type: Option<Scalar>,
+    pub complete: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Call {
+    #[serde(flatten)]
+    pub prototype: Prototype,
+    /// Full architectural SSA register after the call. For narrow declared
+    /// results, only its low return_type.bits bits represent the source value.
+    pub result_register: Option<String>,
+    pub result_ssa: Option<String>,
+}
+#[derive(Default)]
+pub(crate) struct Interfaces {
+    pub declaration: Option<Prototype>,
+    pub sites: BTreeMap<u64, Prototype>,
+}
+
+fn direct(image: &Image, i: &Instruction, stubs: &BTreeSet<usize>) -> Option<u64> {
+    if i.mnemonic != "bl" {
+        return None;
+    }
+    let target = if i.relocation.is_none() {
+        i.target?
+    } else {
+        let [r] = image.relocations.get(&i.address)?.as_slice() else {
+            return None;
+        };
+        let (_, code) = image.code(i.address)?;
+        if r.kind != "PltRelative"
+            || r.bits != 26
+            || r.addend != 0
+            || code.get(..4)? != [0, 0, 0, 0x94]
+        {
+            return None;
+        }
+        r.target_address?
+    };
+    let (sec, _) = image.code(target)?;
+    // Linker veneers carry no source-level parameter evidence.
+    if stubs.contains(&sec.index) || sec.name == "__stub_helper" {
+        return None;
+    }
+    Some(target)
+}
+
+fn inferred(image: &Image, target: u64, signature: &Signature, abi: &Abi) -> Option<Prototype> {
+    if signature.parameters.is_empty() {
+        return None;
+    }
+    let parameters = signature
+        .parameters
+        .iter()
+        .filter_map(|p| {
+            Some(Argument {
+                position: abi.args.iter().position(|&r| r == p.register)?,
+                register: p.register.clone(),
+                bits: p.observed_bits,
+                pointer: p.address_operand,
+                name: None,
+                type_name: None,
+            })
+        })
+        .collect();
+    Some(Prototype {
+        name: image
+            .name(target)
+            .map_or_else(|| format!("sub_{target:x}"), str::to_owned),
+        target,
+        parameters,
+        return_type: None,
+        complete: false,
+        provenance: "callee incoming register use (inferred)".into(),
+    })
+}
+
+pub(crate) fn recover(
+    engine: &mut Engine,
+    f: &Function,
+    limit: usize,
+    debug: Option<&Image>,
+    abi: Abi,
+) -> Result<Interfaces> {
+    let source = debug.or_else(|| engine.image.header.debug.then_some(&engine.image));
+    let recorded = source
+        .filter(|image| image.header.kind != "Relocatable")
+        .map(crate::debug_types::Index::call_index)
+        .transpose()?;
+    let stubs = engine.image.object()?.sections().filter(|s| {
+        matches!(s.flags(), object::SectionFlags::MachO { flags, .. } if flags.typ() == object::macho::S_SYMBOL_STUBS)
+    }).map(|s| s.index().0).collect();
+    let mut analysis = Recovery {
+        engine,
+        abi,
+        recorded,
+        stubs,
+        limit,
+        remaining: 16384,
+        functions: 128,
+        active: BTreeSet::from([f.entry]),
+        known: BTreeMap::new(),
+    };
+    analysis.interfaces(f, 0)
+}
+
+// Summarize each direct target once, in callee-first order. A recursive edge
+// without a declaration and targets beyond the work budget stay unresolved.
+struct Recovery<'a> {
+    engine: &'a mut Engine,
+    abi: Abi,
+    recorded: Option<crate::debug_types::Index>,
+    stubs: BTreeSet<usize>,
+    limit: usize,
+    remaining: usize,
+    functions: usize,
+    active: BTreeSet<u64>,
+    known: BTreeMap<u64, Option<Prototype>>,
+}
+impl Recovery<'_> {
+    fn declaration(&self, entry: u64) -> Option<Prototype> {
+        self.recorded.as_ref()?.at_entry(entry, &self.abi)
+    }
+    fn interfaces(&mut self, f: &Function, depth: usize) -> Result<Interfaces> {
+        let mut sites = BTreeMap::new();
+        for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+            if let Some(target) = direct(&self.engine.image, i, &self.stubs)
+                && let Some(proto) = self.summary(target, depth)?
+            {
+                sites.insert(i.address, proto);
+            }
+        }
+        Ok(Interfaces {
+            declaration: self.declaration(f.entry),
+            sites,
+        })
+    }
+    fn summary(&mut self, target: u64, depth: usize) -> Result<Option<Prototype>> {
+        if let Some(p) = self.known.get(&target) {
+            return Ok(p.clone());
+        }
+        if let Some(p) = self.declaration(target) {
+            self.known.insert(target, Some(p.clone()));
+            return Ok(Some(p));
+        }
+        if self.remaining == 0 || self.functions == 0 || depth >= 4 || !self.active.insert(target) {
+            return Ok(None);
+        }
+        self.functions -= 1;
+        let limit = self.remaining.min(self.limit).min(2048);
+        let result = (|| -> Result<Option<Prototype>> {
+            let f = self.engine.function(target, limit)?;
+            self.remaining = self.remaining.saturating_sub(
+                f.blocks
+                    .iter()
+                    .map(|b| b.instructions.len())
+                    .sum::<usize>()
+                    .max(1),
+            );
+            let nested = self.interfaces(&f, depth + 1)?;
+            let p = ir::lift_with_calls(
+                &f,
+                self.abi,
+                self.engine.components.lifter.as_ref(),
+                &nested,
+            )?;
+            Ok(inferred(
+                &self.engine.image,
+                target,
+                &p.signature,
+                &self.abi,
+            ))
+        })();
+        self.active.remove(&target);
+        crate::analysis::checkpoint()?;
+        let proto = result.unwrap_or(None);
+        self.known.insert(target, proto.clone());
+        Ok(proto)
+    }
+}

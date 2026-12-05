@@ -338,6 +338,25 @@ def arm64e(vra, cc, root):
                 assert result == (0x12344321abcd if sym == "_lanes" else 0x12340000 | (value & 0xffff))
 
 
+def call_edges(vra, cc, root):
+    obj = root / "call_edges.o"
+    run(cc, "-target", "arm64-apple-macos12", "-c", Path(__file__).parent / "fixtures/call_edges.s", "-o", obj)
+    opts = ("--function", "_call_regs")
+    nodes = query(vra, "ir", obj, *opts, "--unoptimized")["blocks"][0]["nodes"]
+    call, = [n for n in nodes if n["kind"] == "call"]
+    assert call["call"]["name"] == "_offset" and call["call"]["parameters"][0]["register"] == "x0"
+    outputs = {s.removesuffix("_" + call["id"]) for s in call["outputs"]}
+    assert {"x0", "x9", "x30", "memory"} <= outputs and not {"x19", "sp"} & outputs
+    adds = [n["expr"]["args"][1] for n in nodes if n["expr"]["op"] == "apply" and n["expr"]["args"][0] == "add"]
+    assert any(a[0]["args"] == call["call"]["result_ssa"] and a[1]["args"].startswith("x19_i") for a in adds)
+    assert any(a[1]["args"] == "x9_" + call["id"] for a in adds)
+
+    p = query(vra, "ir", obj, "--function", "_check_low")
+    # _offset can return 0x100000000. A low-word zero check cannot prove that x0 is zero.
+    from call_matrix import evaluate
+    assert evaluate(p, [0xffffffff], {}) == ([("offset", [0xffffffff])], 0x100000000)
+
+
 def corevideo(vra, path):
     symbol = "_CVPixelBufferGetWidth"
     info = query(vra, "info", path)
@@ -346,6 +365,33 @@ def corevideo(vra, path):
     row, = [s for s in query(vra, "symbols", path, "--filter", symbol) if s["name"] == symbol]
     assert row["source"] == "LC_SYMTAB"
     authenticated(vra, path, symbol, "ptrauth_auth_ia", "x1", "x16")
+    opts = ("--function", symbol)
+    instructions = query(vra, "disasm", path, *opts)["instructions"]
+    bl, = [i for i in instructions if i["mnemonic"] == "bl"]
+    cbz, = [i for i in instructions if i["mnemonic"] == "cbz"]
+    ret, = [i for i in instructions if i["mnemonic"] == "retab"]
+    ir = query(vra, "ir", path, *opts)
+    nodes = [n for b in ir["blocks"] for n in b["nodes"]]
+    call, = [n for n in nodes if n["kind"] == "call"]
+    proto = call["call"]
+    assert proto["target"] == bl["target"] and "_getCVImageBuffer" in proto["name"]
+    assert not proto["complete"] and proto["return_type"] is None
+    assert call["sources"] == [bl["address"]] and call["expr"]["args"][1][1:] == [
+        {"op": "value", "args": "x0_in", "bits": 64}]
+    signature = query(vra, "signature", path, *opts)["inferred"]
+    assert signature == ir["signature"] and signature["parameters"][0]["evidence"] == [bl["address"]]
+    branch, = [n for n in nodes if n["kind"] == "branch" and cbz["address"] in n["sources"]]
+    assert branch["expr"]["args"] == ["eq", [
+        {"op": "value", "args": proto["result_ssa"], "bits": 64},
+        {"op": "constant", "args": 0, "bits": 64}]]
+    zero, = [n for n in nodes if n["kind"] == "return"]
+    assert zero["expr"] == {"op": "constant", "args": 0, "bits": 64}
+    assert set(zero["sources"]) == {cbz["address"], ret["address"]}
+    lines = query(vra, "decompile", path, *opts)["lines"]
+    result = "result_" + call["id"]
+    assert any(result in l["text"] and "(x0_in)" in l["text"] for l in lines if bl["address"] in l["instructions"])
+    assert any(result + " == 0" in l["text"] for l in lines if cbz["address"] in l["instructions"])
+    assert any("return 0;" in l["text"] for l in lines if ret["address"] in l["instructions"])
     if sys.platform == "darwin":
         check_otool(vra, path)
         import re
@@ -372,6 +418,7 @@ def verify(vra, cc, root):
     if sys.platform == "darwin":
         apple_tools(vra, root, lib)
     arm64e(vra, cc, root)
+    call_edges(vra, cc, root)
     print("Mach-O slice selection, project isolation, metadata recovery and ARM64e rendering passed")
 
 
