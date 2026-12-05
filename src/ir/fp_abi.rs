@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Source<'a> {
     Input(&'a str),
-    Call(u64, Option<u16>),
+    Call(u64, &'a str, Option<u16>),
     Arithmetic(u16),
     Unknown,
 }
@@ -52,11 +52,25 @@ impl<'a> Lanes<'a> {
             match &e.term {
                 Term::Value(v) if seen.insert(v.as_str()) => match self.defs.get(v.as_str()) {
                     Some(n) if n.dest.as_ref() == Some(v) => work.push(&n.expr),
-                    Some(n) if n.kind == "call" && v == &format!("v0_{}", n.id) => {
-                        result.insert(Source::Call(
-                            n.sources[0],
-                            n.call.as_ref().and_then(|c| c.prototype.fp_result_bits()),
-                        ));
+                    Some(n) if n.kind == "call" => {
+                        if let Some((reg, _)) = v.split_once('_')
+                            && matches!(reg, "v0" | "v1" | "v2" | "v3")
+                        {
+                            let bits = n.call.as_ref().and_then(|c| {
+                                c.result_members
+                                    .iter()
+                                    .find(|m| m.ssa == *v)
+                                    .map(|m| m.lane.bits)
+                                    .or_else(|| {
+                                        (reg == "v0")
+                                            .then(|| c.prototype.fp_result_bits())
+                                            .flatten()
+                                    })
+                            });
+                            result.insert(Source::Call(n.sources[0], reg, bits));
+                        } else {
+                            result.insert(Source::Unknown);
+                        }
                     }
                     None if v.ends_with("_in") => {
                         result.insert(Source::Input(v));
@@ -192,6 +206,7 @@ impl<'a> Lanes<'a> {
         &self,
         blocks: &'a [IrBlock],
         return_bits: Option<u16>,
+        include_stores: bool,
         mut observe: impl FnMut(Source<'a>, u16, &Node, UseKind),
     ) {
         for n in blocks.iter().flat_map(|b| &b.nodes) {
@@ -206,11 +221,25 @@ impl<'a> Lanes<'a> {
                 for arg in a.iter().skip(2) {
                     read(arg, arg.bits, UseKind::Operand);
                 }
+            } else if include_stores
+                && n.kind == "store"
+                && let Term::Apply(op, a) = &n.expr.term
+                && op == "store"
+                && matches!(a[2].bits, 32 | 64)
+            {
+                read(&a[2], a[2].bits, UseKind::Operand);
             } else if let (Some(call), Term::Apply(_, a)) = (&n.call, &n.expr.term) {
                 for p in &call.prototype.parameters {
                     if p.register.starts_with('v') {
                         read(&a[1 + p.position], p.bits, UseKind::CallArgument);
                     }
+                }
+            } else if n.kind == "return"
+                && let Term::Apply(op, values) = &n.expr.term
+                && matches!(op.as_str(), "hfa_return" | "observed_fp_lanes")
+            {
+                for e in values {
+                    read(e, e.bits, UseKind::DeclaredReturn);
                 }
             } else if n.kind == "return"
                 && let Some(bits) = return_bits
@@ -227,7 +256,8 @@ pub(super) fn analyze(
     declared: Option<u16>,
     caller: &[CallerUse],
 ) {
-    if declared.is_none()
+    if sig.result_lanes.is_empty()
+        && declared.is_none()
         && caller.is_empty()
         && !blocks.iter().flat_map(|b| &b.nodes).any(|n| {
             n.kind == "fp_eval"
@@ -245,7 +275,7 @@ pub(super) fn analyze(
     }
     let lanes = Lanes::new(blocks);
     let mut parameters = BTreeMap::new();
-    lanes.observations(blocks, declared, |src, bits, node, _| {
+    lanes.observations(blocks, declared, false, |src, bits, node, _| {
         let Source::Input(name) = src else { return };
         let Some(reg) = name.strip_suffix("_in") else {
             return;
@@ -284,7 +314,7 @@ pub(super) fn analyze(
                     let src = lanes.sources(&a[1], bits);
                     !src.is_empty()
                         && src.iter().all(|s| match s {
-                            Source::Call(_, Some(w)) | Source::Arithmetic(w) => *w == bits,
+                            Source::Call(_, _, Some(w)) | Source::Arithmetic(w) => *w == bits,
                             Source::Input("v0_in") => {
                                 lanes.scalar_write(&a[1], bits).is_some()
                                     || (!caller.is_empty()
@@ -327,9 +357,10 @@ pub(crate) fn caller_uses(
 ) -> BTreeSet<CallerUse> {
     let mut uses = BTreeSet::new();
     let declared = p.declaration.as_ref().and_then(|d| d.fp_result_bits());
-    if declared.is_none()
+    if p.signature.result_lanes.is_empty()
+        && declared.is_none()
         && !p.blocks.iter().flat_map(|b| &b.nodes).any(|n| {
-            n.kind == "fp_eval"
+            matches!(n.kind.as_str(), "fp_eval" | "store")
                 || n.call.as_ref().is_some_and(|c| {
                     c.prototype
                         .parameters
@@ -340,11 +371,12 @@ pub(crate) fn caller_uses(
     {
         return uses;
     }
-    Lanes::new(&p.blocks).observations(&p.blocks, declared, |src, bits, n, kind| {
-        if let Source::Call(pc, _) = src
+    Lanes::new(&p.blocks).observations(&p.blocks, declared, true, |src, bits, n, kind| {
+        if let Source::Call(pc, reg, _) = src
             && calls.contains(&pc)
         {
             uses.insert(CallerUse {
+                register: Some(reg.to_owned()),
                 caller,
                 kind,
                 call_instruction: pc,
@@ -366,4 +398,30 @@ pub(crate) fn low_input(e: &Expr, bits: u16) -> Option<&Expr> {
         _ => return None,
     };
     (bits <= e.bits && bits <= low.bits).then_some(low)
+}
+
+// Multiple consumed SIMD result lanes provide machine evidence only. The
+// caller cannot recover source field names or aggregate grouping from this.
+pub(crate) fn observed_lanes(uses: &[CallerUse]) -> Vec<crate::calls::Lane> {
+    let mut widths = BTreeMap::<usize, u16>::new();
+    for u in uses {
+        if let Some(index) = u
+            .register
+            .as_deref()
+            .and_then(|r| r.strip_prefix('v'))
+            .and_then(|s| s.parse::<usize>().ok())
+            && index < 4
+            && matches!(u.observed_bits, 32 | 64)
+        {
+            let w = widths.entry(index).or_default();
+            *w = (*w).max(u.observed_bits);
+        }
+    }
+    if widths.keys().all(|i| *i == 0) {
+        return vec![];
+    }
+    widths
+        .into_iter()
+        .map(|(i, bits)| crate::calls::Lane::new(i, bits, None, None))
+        .collect()
 }

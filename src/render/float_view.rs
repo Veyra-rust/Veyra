@@ -61,6 +61,7 @@ pub(crate) fn project(p: &mut Program) {
         .flat_map(|b| &b.nodes)
         .any(|n| n.kind == "fp_eval")
         && p.signature.fp_result_bits.is_none()
+        && p.signature.result_lanes.is_empty()
         && p.signature
             .parameters
             .iter()

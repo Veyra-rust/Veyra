@@ -22,7 +22,45 @@ pub struct Scalar {
     pub pointer_die: Option<usize>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Lane {
+    pub register: String,
+    pub abi_register: String,
+    pub bits: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+}
+impl Lane {
+    pub(crate) fn new(index: usize, bits: u16, field: Option<String>, offset: Option<u64>) -> Self {
+        let register = format!("v{index}");
+        Self {
+            abi_register: view(&register, bits),
+            register,
+            bits,
+            field,
+            offset,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Formal {
+    pub name: Option<String>,
+    pub type_name: Option<String>,
+    pub position: usize,
+    pub first_operand: usize,
+    pub mapping: String,
+    pub operand_count: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Argument {
+    /// Source formal that owns this operand. Inferred registers have no source position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_position: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
     /// ABI view of the backing register (for example w0, s0 or d0).
     pub abi_register: String,
     pub position: usize,
@@ -36,6 +74,12 @@ pub struct Argument {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prototype {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formals: Vec<Formal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result_lanes: Vec<Lane>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unmapped_return: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferred_fp_result_bits: Option<u16>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -47,7 +91,7 @@ pub struct Prototype {
     /// None means unknown. A recorded void has zero bits.
     pub return_type: Option<Scalar>,
     pub complete: bool,
-    /// A scalar register declaration, or a fully decoded leaf whose memory
+    /// A register-only declaration, or a fully decoded leaf whose memory
     /// accesses are confined below its incoming SP.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub register_arguments_only: bool,
@@ -77,7 +121,15 @@ pub(crate) fn view(root: &str, bits: u16) -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallMember {
+    #[serde(flatten)]
+    pub lane: Lane,
+    pub ssa: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Call {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result_members: Vec<CallMember>,
     #[serde(flatten)]
     pub prototype: Prototype,
     /// Full architectural SSA register after the call. For narrow declared
@@ -146,7 +198,10 @@ fn direct(image: &Image, i: &Instruction, stubs: &BTreeSet<usize>) -> Option<u64
 
 fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Option<Prototype> {
     let signature = &program.signature;
-    if signature.parameters.is_empty() && signature.fp_result_bits.is_none() {
+    if signature.parameters.is_empty()
+        && signature.fp_result_bits.is_none()
+        && signature.result_lanes.is_empty()
+    {
         return None;
     }
     let bank_start = signature
@@ -165,6 +220,9 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
         .iter()
         .filter_map(|p| {
             Some(Argument {
+                source_position: None,
+                field: None,
+                offset: None,
                 abi_register: view(&p.register, p.observed_bits),
                 position: if let Some(v) = p.register.strip_prefix('v') {
                     bank_start + v.parse::<usize>().ok()?
@@ -181,6 +239,9 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
         })
         .collect();
     Some(Prototype {
+        formals: vec![],
+        result_lanes: program.signature.result_lanes.clone(),
+        unmapped_return: false,
         source_order_unknown: mixed,
         inferred_fp_result_bits: signature.fp_result_bits,
         name: image
@@ -281,12 +342,90 @@ impl Recovery<'_> {
                 sites.insert(i.address, proto);
             }
         }
-        Ok(Interfaces {
+        let mut interfaces = Interfaces {
             macho: true,
             declaration: self.declaration(f.entry),
             sites,
             ..Default::default()
-        })
+        };
+        // A callee containing only register shuffles gives no scalar width.
+        // Sample this caller's actual post-call consumers before summarizing
+        // the inputs that reach each consumed lane in the target.
+        let unresolved: BTreeMap<_, _> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| {
+                interfaces
+                    .sites
+                    .get(&i.address)
+                    .is_none_or(|p| p.provenance != "DWARF subprogram entry")
+            })
+            .filter_map(|i| Some((i.address, direct(&self.engine.image, i, &self.stubs)?)))
+            .collect();
+        if !unresolved.is_empty() {
+            let probe = ir::lift_with_calls(
+                f,
+                self.abi,
+                self.engine.components.lifter.as_ref(),
+                &interfaces,
+            )?;
+            let observed =
+                ir::fp_abi::caller_uses(f.entry, &probe, &unresolved.keys().copied().collect());
+            let mut by_call = BTreeMap::<u64, Vec<_>>::new();
+            for u in observed {
+                by_call.entry(u.call_instruction).or_default().push(u);
+            }
+            for (pc, uses) in by_call {
+                let target = unresolved[&pc];
+                if ir::fp_abi::observed_lanes(&uses).is_empty()
+                    || self.remaining == 0
+                    || self.functions == 0
+                    || self.active.contains(&target)
+                {
+                    continue;
+                }
+                self.functions -= 1;
+                let Ok(callee) = self
+                    .engine
+                    .function(target, self.limit.min(self.remaining).min(2048))
+                else {
+                    continue;
+                };
+                self.remaining = self
+                    .remaining
+                    .saturating_sub(callee.blocks.iter().map(|b| b.instructions.len()).sum());
+                let known = callee
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter_map(|i| {
+                        let dest = direct(&self.engine.image, i, &self.stubs)?;
+                        Some((
+                            i.address,
+                            self.declaration(dest)
+                                .or_else(|| self.known.get(&dest)?.clone())?,
+                        ))
+                    })
+                    .collect();
+                let context = Interfaces {
+                    macho: true,
+                    sites: known,
+                    fp_caller_uses: uses,
+                    ..Default::default()
+                };
+                let p = ir::lift_with_calls(
+                    &callee,
+                    self.abi,
+                    self.engine.components.lifter.as_ref(),
+                    &context,
+                )?;
+                if let Some(proto) = inferred(&self.engine.image, target, &p, &self.abi) {
+                    interfaces.sites.insert(pc, proto);
+                }
+            }
+        }
+        Ok(interfaces)
     }
     fn observe_callers(&mut self, target: u64, result: &mut Interfaces) -> Result<()> {
         let limit = self.limit.min(2048);

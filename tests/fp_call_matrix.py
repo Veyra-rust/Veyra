@@ -30,6 +30,10 @@ def execute(programs, name, registers, calls):
             return POISON
         op, args = v
         a = [read(x) for x in args]
+        if op in ("hfa_return", "observed_fp_lanes"):
+            lanes = p["signature"]["result_lanes"]
+            assert len(lanes) == len(a)
+            return {lane["register"]: value for lane, value in zip(lanes, a)}
         if op in ("zext", "trunc"):
             return a[0] % (1 << w)
         if op == "insert_low":
@@ -86,6 +90,14 @@ def execute(programs, name, registers, calls):
                 low = execute(programs, target, supplied, calls)
                 for out in n["outputs"]:
                     state[out] = 0 if out.startswith(("fpcr_", "fpsr_", "memory_")) else POISON
+                if c.get("result_members"):
+                    assert set(low) == {m["register"] for m in c["result_members"]}
+                    for member in c["result_members"]:
+                        dest, reg, bits = member["ssa"], member["register"], member["bits"]
+                        assert dest == f"{reg}_{n['id']}" and dest in n["outputs"]
+                        mask = (1 << bits) - 1
+                        state[dest] = (POISON & ~mask) | (low[reg] & mask)
+                    continue
                 assert c["result_ssa"] in n["outputs"]
                 width = 64 if c["result_register"] == "d0" else 32
                 assert c["result_register"] in ("s0", "d0") and c["result_ssa"].startswith("v0_")
@@ -169,7 +181,9 @@ def check(vra, image, debug, opt, ref):
         if debug:
             declared = query(vra,"signature",image,"--function","interleaved",*flags)["declaration"]
             assert [a["abi_register"] for a in declared["parameters"]] == ["d0","w0","s1","w1","d2","s3","d4","s5","d6"]
-            assert "declaration" not in query(vra,"ir",image,"--function","ninth_fp",*flags)
+            ninth = query(vra,"ir",image,"--function","ninth_fp",*flags)["declaration"]
+            assert ninth["return_type"]["name"] == "double" and not ninth["complete"]
+            assert len(ninth["parameters"]) == 8 and ninth["formals"][8]["operand_count"] == 0
         other = query(vra,"ir",image,"--function","store_sum",*flags,*extra)
         assert other["return_evidence"]["register"] == "x0" and "fp_result_bits" not in other["signature"]
 

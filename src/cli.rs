@@ -818,6 +818,15 @@ pub fn print(w: &mut impl Write, cmd: &str, mut v: Value, o: &Options) -> Result
                     ir_expr(&exit["value"]),
                     cell("", &exit["origin"])
                 )?;
+                for member in exit["members"].as_array().into_iter().flatten() {
+                    writeln!(
+                        w,
+                        "    {} {} = {}",
+                        member["abi_register"].as_str().unwrap_or("?"),
+                        member["field"].as_str().unwrap_or(""),
+                        ir_expr(&member["value"])
+                    )?;
+                }
                 if let Some(condition) = exit.get("condition") {
                     writeln!(
                         w,
@@ -843,10 +852,11 @@ pub fn print(w: &mut impl Write, cmd: &str, mut v: Value, o: &Options) -> Result
             for observed in evidence["caller_uses"].as_array().into_iter().flatten() {
                 writeln!(
                     w,
-                    "  caller {:#x}: call {:#x}, {}-bit use at {:#x}",
+                    "  caller {:#x}: call {:#x}, {}-bit use of {} at {:#x}",
                     observed["caller"].as_u64().unwrap_or_default(),
                     observed["call_instruction"].as_u64().unwrap_or_default(),
                     observed["observed_bits"],
+                    observed["register"].as_str().unwrap_or("x0"),
                     observed["use_instruction"].as_u64().unwrap_or_default()
                 )?;
             }

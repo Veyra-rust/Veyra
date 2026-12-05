@@ -943,14 +943,29 @@ fn apply_call_interface(n: &mut Node, proto: &crate::calls::Prototype, abi: Abi,
         };
         operands.push(Expr::reg(&arg.register, backing).cast(arg.bits));
     }
+    if let Some(last) = proto.formals.last() {
+        while operands.len() < 1 + last.first_operand + last.operand_count.max(1) {
+            operands.push(Expr::unknown("unmapped argument", bits));
+        }
+    }
     n.expr = Expr::op("call", 0, operands);
-    let has_result = proto.return_type.as_ref().is_none_or(|ty| ty.bits != 0);
+    let has_result = proto.result_lanes.is_empty()
+        && !proto.unmapped_return
+        && proto.return_type.as_ref().is_none_or(|ty| ty.bits != 0);
     let root = if proto.fp_result_bits().is_some() {
         "v0"
     } else {
         abi.ret
     };
     n.call = Some(crate::calls::Call {
+        result_members: proto
+            .result_lanes
+            .iter()
+            .map(|lane| crate::calls::CallMember {
+                lane: lane.clone(),
+                ssa: version(&lane.register, &n.id),
+            })
+            .collect(),
         prototype: proto.clone(),
         result_register: has_result.then(|| {
             proto
@@ -1004,6 +1019,9 @@ pub(crate) fn lift_with_calls(
                     && let Some(proto) = interfaces.sites.get(&i.address)
                 {
                     apply_call_interface(&mut n, proto, abi, bits);
+                    for lane in &proto.result_lanes {
+                        registers.insert(lane.register.clone(), 128);
+                    }
                     if proto.fp_result_bits().is_some() {
                         registers.insert("v0".into(), 128);
                     }
@@ -1042,7 +1060,31 @@ pub(crate) fn lift_with_calls(
                         .as_ref()
                         .is_some_and(|c| c.prototype.fp_result_bits().is_some())
             }));
-    if declared_fp.is_some() || vector_candidate {
+    let result_lanes = match &interfaces.declaration {
+        Some(d) => d.result_lanes.clone(),
+        None => fp_abi::observed_lanes(&interfaces.fp_caller_uses),
+    };
+    if !result_lanes.is_empty() {
+        let values: Vec<_> = result_lanes
+            .iter()
+            .map(|l| {
+                registers.insert(l.register.clone(), 128);
+                Expr::reg(&l.register, 128).cast(l.bits)
+            })
+            .collect();
+        for ret in blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.nodes)
+            .filter(|n| n.kind == "return")
+        {
+            let op = if interfaces.declaration.is_some() {
+                "hfa_return"
+            } else {
+                "observed_fp_lanes"
+            };
+            ret.expr = Expr::op(op, 0, values.clone());
+        }
+    } else if declared_fp.is_some() || vector_candidate {
         registers.insert(vector_result.into(), 128);
         for ret in blocks
             .iter_mut()
@@ -1234,6 +1276,7 @@ pub(crate) fn lift_with_calls(
     let frame = crate::frame::recover(&blocks, &f.arch);
     let mut signature = crate::types::signature_with_frame(&blocks, &abi, &frame);
     if interfaces.macho {
+        signature.result_lanes = result_lanes;
         fp_abi::analyze(
             &blocks,
             &mut signature,
@@ -1260,6 +1303,27 @@ pub(crate) fn lift_with_calls(
             }
         }
     }
+    let unmapped_return = interfaces
+        .declaration
+        .as_ref()
+        .is_some_and(|d| d.unmapped_return);
+    if unmapped_return {
+        signature.candidate_result_register = "unmapped".into();
+        for n in blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.nodes)
+            .filter(|n| n.kind == "return")
+        {
+            n.expr = Expr::unknown("unmapped declared return", 0);
+        }
+    } else if !signature.result_lanes.is_empty() {
+        signature.candidate_result_register = signature
+            .result_lanes
+            .iter()
+            .map(|l| l.abi_register.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
     let return_evidence = interfaces.layouts.as_ref().map(|_| {
         crate::returns::collect(
             &blocks,
@@ -1279,15 +1343,19 @@ pub(crate) fn lift_with_calls(
             .flat_map(|b| &mut b.nodes)
             .filter(|n| n.kind == "return")
         {
-            n.expr = if ty.bits == 0 {
-                Expr::op("void", 0, vec![])
-            } else {
-                n.expr.clone().cast(ty.bits)
-            };
+            if !unmapped_return && signature.result_lanes.is_empty() {
+                n.expr = if ty.bits == 0 {
+                    Expr::op("void", 0, vec![])
+                } else {
+                    n.expr.clone().cast(ty.bits)
+                };
+            }
             n.text = Some("DWARF return type".into());
         }
     }
-    let convention = if interfaces.macho
+    let convention = if !signature.result_lanes.is_empty() {
+        "AAPCS64 SIMD result registers"
+    } else if interfaces.macho
         && (signature.fp_result_bits.is_some()
             || signature
                 .parameters

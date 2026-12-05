@@ -16,6 +16,8 @@ pub struct Line {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pseudocode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<crate::calls::Prototype>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_evidence: Option<crate::returns::Evidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_frame: Vec<FrameOmission>,
@@ -73,6 +75,21 @@ fn stack_name(offset: i64, bits: u16) -> String {
         offset.unsigned_abs()
     )
 }
+// A union or unnamed member can have a known ABI offset without a unique designator.
+fn member_access(base: &str, field: Option<&str>, offset: Option<u64>, bits: u16) -> String {
+    match (field, offset) {
+        (Some(field), _) => format!("{base}.{field}"),
+        (_, Some(offset)) => format!("fp_at_byte_offset<{bits}>({base}, {offset})"),
+        _ => base.to_owned(),
+    }
+}
+fn initializer(field: Option<&str>, offset: Option<u64>, value: &str) -> String {
+    if let Some(field) = field {
+        format!(".{field} = {value}")
+    } else {
+        format!("/* byte offset {} */ {value}", offset.unwrap_or_default())
+    }
+}
 fn ident(name: &str) -> String {
     let mut s = name
         .chars()
@@ -110,6 +127,7 @@ fn target(e: &Edge) -> String {
     )
 }
 struct Writer<'a> {
+    aggregate_type: Option<&'a str>,
     exits: BTreeMap<&'a str, &'a crate::returns::Exit>,
     compact_return: bool,
     return_register: &'a str,
@@ -371,6 +389,30 @@ impl<'nodes> Writer<'nodes> {
         if matches!(&n.expr.term, Term::Apply(op, _) if op == "void") {
             return "return;".into();
         }
+        if let Term::Apply(op, values) = &n.expr.term
+            && matches!(op.as_str(), "hfa_return" | "observed_fp_lanes")
+            && let Some(exit) = self.exits.get(n.id.as_str())
+        {
+            let fields = exit
+                .members
+                .iter()
+                .zip(values)
+                .map(|(member, expr)| {
+                    let v = self.float_value(self.expr(expr, from), member.lane.bits);
+                    if member.lane.offset.is_some() {
+                        initializer(member.lane.field.as_deref(), member.lane.offset, &v)
+                    } else {
+                        format!("{} = {v}", member.lane.abi_register)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return if let Some(ty) = self.aggregate_type {
+                format!("return ({ty}){{ {fields} }};")
+            } else {
+                format!("return_control(); /* {fields}; source grouping and return type unknown */")
+            };
+        }
         let typed = n.text.as_deref() == Some("DWARF return type");
         let exit = self.exits.get(n.id.as_str()).copied().filter(
             |_| !matches!(&n.expr.term, Term::Apply(op, _) if op == "abi_return_candidates"),
@@ -519,8 +561,11 @@ impl<'nodes> Writer<'nodes> {
                                 value = format!("/* {} */ {value}", param.abi_register);
                             }
                         }
-                        if proto.complete
-                            && let Some(param) = proto.parameters.get(pos)
+                        if let Some(param) = proto
+                            .parameters
+                            .iter()
+                            .find(|a| a.position == pos && a.offset.is_none())
+                            && !proto.formals.is_empty()
                             && let Some(name) = &param.name
                         {
                             value = format!(
@@ -531,7 +576,56 @@ impl<'nodes> Writer<'nodes> {
                         }
                         args.push(value);
                     }
+                    if !proto.formals.is_empty() {
+                        args = proto
+                            .formals
+                            .iter()
+                            .map(|f| {
+                                if f.mapping != "register" {
+                                    return format!(
+                                        "unknown_argument(/* {} {} */)",
+                                        safe_text(f.name.as_deref().unwrap_or("?")),
+                                        f.mapping
+                                    );
+                                }
+                                let first = f.first_operand;
+                                let fields = proto
+                                    .parameters
+                                    .iter()
+                                    .filter(|p| {
+                                        p.position >= first && p.position < first + f.operand_count
+                                    })
+                                    .filter(|p| p.offset.is_some())
+                                    .map(|p| {
+                                        initializer(p.field.as_deref(), p.offset, &args[p.position])
+                                    })
+                                    .collect::<Vec<_>>();
+                                if fields.is_empty() {
+                                    args[first].clone()
+                                } else {
+                                    format!(
+                                        "({}){{ {} }}",
+                                        f.type_name.as_deref().unwrap_or("unknown"),
+                                        fields.join(", ")
+                                    )
+                                }
+                            })
+                            .collect();
+                    }
                     let result = if call
+                        .result_members
+                        .iter()
+                        .any(|m| self.used_results.contains(&m.ssa))
+                    {
+                        format!(
+                            "{} result_{} = ",
+                            proto
+                                .return_type
+                                .as_ref()
+                                .map_or("observed_registers", |t| t.name.as_str()),
+                            n.id
+                        )
+                    } else if call
                         .result_ssa
                         .as_ref()
                         .is_some_and(|v| self.used_results.contains(v))
@@ -551,6 +645,8 @@ impl<'nodes> Writer<'nodes> {
                         " /* register arguments, source order unknown */"
                     } else if proto.complete {
                         ""
+                    } else if !proto.formals.is_empty() {
+                        " /* partial ABI mapping */"
                     } else {
                         " /* inferred arguments */"
                     };
@@ -846,7 +942,23 @@ impl CLike {
             for dest in &n.outputs {
                 if let Some(reg) = dest.strip_suffix(&format!("_{}", n.id)) {
                     let value = if let Some(call) = &n.call {
-                        if call.result_ssa.as_ref() == Some(dest) {
+                        if let Some(member) = call.result_members.iter().find(|m| &m.ssa == dest) {
+                            if counts.contains_key(dest) {
+                                used_results.insert(dest.clone());
+                            }
+                            let l = &member.lane;
+                            let base = format!("result_{}", n.id);
+                            let value = if l.offset.is_some() {
+                                member_access(&base, l.field.as_deref(), l.offset, l.bits)
+                            } else {
+                                format!("{base}.{}", l.abi_register)
+                            };
+                            narrow_values.insert(
+                                dest.clone(),
+                                (l.bits, format!("bits_of_f{}({value})", l.bits)),
+                            );
+                            format!("abi_{reg}_from_low{}({value})", l.bits)
+                        } else if call.result_ssa.as_ref() == Some(dest) {
                             if counts.contains_key(dest) {
                                 used_results.insert(dest.clone());
                             }
@@ -915,11 +1027,11 @@ impl CLike {
         let (result_ty, args, source) = if let Some(d) = &p.declaration {
             let mut args = vec![];
             for p in &d.parameters {
-                let name = p
-                    .name
-                    .as_deref()
-                    .map(ident)
-                    .unwrap_or_else(|| format!("arg{}", p.position));
+                let name =
+                    p.name.as_deref().map(ident).unwrap_or_else(|| {
+                        format!("arg{}", p.source_position.unwrap_or(p.position))
+                    });
+                let name = member_access(&name, p.field.as_deref(), p.offset, p.bits);
                 let ssa = format!("{}_in", p.register);
                 if p.register.starts_with('v') {
                     narrow_values.insert(
@@ -939,9 +1051,21 @@ impl CLike {
                 } else {
                     effects.insert(ssa, name.clone());
                 }
+            }
+            for f in &d.formals {
+                let name = f
+                    .name
+                    .as_deref()
+                    .map(ident)
+                    .unwrap_or_else(|| format!("arg{}", f.position));
+                let note = if f.mapping == "register" {
+                    String::new()
+                } else {
+                    format!(" /* {} ABI mapping */", f.mapping)
+                };
                 args.push(format!(
-                    "{} {name}",
-                    p.type_name.as_deref().unwrap_or("unknown")
+                    "{} {name}{note}",
+                    f.type_name.as_deref().unwrap_or("unknown")
                 ));
             }
             (
@@ -993,6 +1117,11 @@ impl CLike {
             )
         };
         let mut w = Writer {
+            aggregate_type: p
+                .declaration
+                .as_ref()
+                .and_then(|d| d.return_type.as_ref())
+                .map(|t| t.name.as_str()),
             return_register: p.return_evidence.as_ref().map_or("x0", |r| &r.register),
             fp_result_bits: p.signature.fp_result_bits,
             exits: p
@@ -1342,6 +1471,7 @@ impl CLike {
             ));
         }
         Pseudocode {
+            declaration: p.declaration.clone(),
             return_evidence: p.return_evidence.clone(),
             omitted_frame: vec![],
             folded_argument_copies: vec![],

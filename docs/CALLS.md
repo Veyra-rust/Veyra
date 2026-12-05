@@ -116,4 +116,27 @@ With `mode = 1`, `a = 5.25` and `b = 1.75`, the callee receives `1.75` and `5.25
 
 Without a dSYM, numeric operations and known call operands supply evidence for the incoming lanes. An inferred mixed call labels its operands by ABI register and marks source order unknown. A lone `ret` gives no evidence for choosing float or double. A known caller that uses the returned scalar lane can supply its observed width. The declared type stays unknown.
 
-In all three JSON outputs, `return_evidence.register` identifies the scalar view, `backing_register` identifies `v0`, and each exit retains both the 128-bit SSA value and the scalar expression. The full IR retains the FPCR and FPSR inputs, FP event, status update and architectural vector write. The default view presents the numeric expression at its instruction and tracks folded copies in its assembly mappings. Recorded signature mapping currently covers fixed-arity, register-passed integer, pointer, float and double scalars. Stack overflow arguments, aggregates, extended precision and variadic signatures remain outside that mapping.
+In all three JSON outputs, `return_evidence.register` identifies the scalar view, `backing_register` identifies `v0`, and each exit retains both the 128-bit SSA value and the scalar expression. The full IR retains the FPCR and FPSR inputs, FP event, status update and architectural vector write. The default view presents the numeric expression at its instruction and tracks folded copies in its assembly mappings. Recorded scalar mappings cover fixed-arity, register-passed integers, pointers, floats and doubles.
+
+## Homogeneous floating-point aggregates on ARM64 Mach-O
+
+For a register-passed `Point` containing two doubles, `p.x` arrives in the low 64 bits of `v0` and `p.y` in the low 64 bits of `v1`. A returned `Point` uses the same two lanes. With the matching dSYM, the optimized fixture renders these operations (temporary names shortened).
+
+```c
+Point swap_xy(Point p) {
+    return (Point){ .x = p.y, .y = p.x };
+}
+
+double spread(Point p) {
+    Point q = swap_xy((Point){ .x = p.x, .y = p.y });
+    return q.x - q.y;
+}
+```
+
+Veyra checks the DWARF member offsets, aggregate size, and base types before assigning one SIMD register per element. It supports one to four float or double elements, including nested structures and fixed-size arrays. Overlapping homogeneous union members share a lane and retain its byte offset when field names are ambiguous. If the complete argument will not fit in the remaining SIMD registers, the whole argument goes on the stack. Later integer arguments can still use free general-purpose registers. Reading these stacked aggregates, mixed aggregate fields in general-purpose registers, indirect aggregate returns, and variadic interfaces remains outside this analysis. [Arm procedure call standard, sections 6.8–6.9](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#parameter-passing)
+
+`signature`, `ir`, and `decompile --json` expose the same `declaration`. Its `formals` list preserves source argument order and records the mapping for each parameter. Its `parameters` list contains the mapped operands, indexed by `position` within the call and by `source_position` within the declaration. A partial mapping retains the declared return type. An IR call exposes each returned register version in `call.result_members`. Each exit in `return_evidence.exits` records the full register, projected value, and defining instruction addresses for each member.
+
+Without a matching declaration, the caller's subtraction establishes a 64-bit use of both post-call registers. The callee reports `d0 = d1_in` and `d1 = d0_in`. The register-use observations carry the call and use addresses. Source field names and grouping remain unknown.
+
+The fixture links separate caller and callee objects for ARM64 and ARM64e at `-O0` and `-O2`. The test executes the emitted SSA and compares it with native execution for both input orders. [Source fixture](../tests/fixtures/hfa.c) · [Caller](../tests/fixtures/hfa_caller.c) · [Numeric and provenance checks](../tests/hfa_matrix.py)

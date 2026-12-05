@@ -18,7 +18,18 @@ pub enum Origin {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemberValue {
+    #[serde(flatten)]
+    pub lane: crate::calls::Lane,
+    pub register_value: Expr,
+    pub value: Expr,
+    pub definition_instructions: BTreeSet<u64>,
+    pub trace_complete: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Exit {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<MemberValue>,
     pub instruction: u64,
     pub ir: String,
     /// The full architectural value before applying a declaration or path fact.
@@ -50,6 +61,9 @@ pub enum UseKind {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialOrd, Ord, PartialEq, Eq)]
 pub struct CallerUse {
+    /// SIMD backing register. Existing integer observations refer to x0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register: Option<String>,
     pub kind: UseKind,
     pub caller: u64,
     pub call_instruction: u64,
@@ -190,6 +204,10 @@ pub(crate) fn collect(
             frame::offsets(blocks, "sp_in")
         },
     };
+    let lanes = interfaces.declaration.as_ref().map_or_else(
+        || crate::ir::fp_abi::observed_lanes(&interfaces.fp_caller_uses),
+        |d| d.result_lanes.clone(),
+    );
     let facts = crate::ir::zero_edges(blocks, entry);
     let mut exits = Vec::new();
     for block in blocks {
@@ -241,11 +259,36 @@ pub(crate) fn collect(
                 }
             };
             let observed_bits = match &value.term {
+                _ if value.bits == 0 => None,
                 Term::Apply(op, a) if op == "zext" => Some(a[0].bits),
                 _ if origin == Origin::Unknown => None,
                 _ => Some(value.bits),
             };
+            let mut members = vec![];
+            if let Term::Apply(op, args) = &register.term
+                && matches!(op.as_str(), "hfa_return" | "observed_fp_lanes")
+            {
+                for (lane, expr) in lanes.iter().zip(args) {
+                    let mut trace = Trace {
+                        instructions: BTreeSet::new(),
+                        remaining: 256,
+                        complete: true,
+                    };
+                    let value = defs.resolve(expr, &mut trace, 32);
+                    members.push(MemberValue {
+                        lane: lane.clone(),
+                        register_value: match &expr.term {
+                            Term::Apply(op, a) if op == "trunc" => a[0].clone(),
+                            _ => expr.clone(),
+                        },
+                        value,
+                        definition_instructions: trace.instructions,
+                        trace_complete: trace.complete,
+                    });
+                }
+            }
             exits.push(Exit {
+                members,
                 instruction: n.sources[0],
                 ir: n.id.clone(),
                 register_value: match &register.term {
@@ -264,11 +307,21 @@ pub(crate) fn collect(
     let decl = interfaces.declaration.as_ref();
     Evidence {
         backing_register: fp_bits.map(|_| "v0".into()),
-        register: fp_bits.map_or_else(|| "x0".into(), |w| crate::calls::view("v0", w)),
+        register: if decl.is_some_and(|d| d.unmapped_return) {
+            "unmapped".into()
+        } else if lanes.is_empty() {
+            fp_bits.map_or_else(|| "x0".into(), |w| crate::calls::view("v0", w))
+        } else {
+            lanes
+                .iter()
+                .map(|l| l.abi_register.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
         declared_type: decl.and_then(|d| d.return_type.clone()),
         declaration_provenance: decl.map(|d| d.provenance.clone()),
         exits,
-        caller_uses: if fp_bits.is_some() {
+        caller_uses: if fp_bits.is_some() || !lanes.is_empty() {
             interfaces.fp_caller_uses.clone()
         } else {
             interfaces.caller_uses.clone()
@@ -332,6 +385,7 @@ pub(crate) fn caller_uses(
                     }
                 } else {
                     uses.insert(CallerUse {
+                        register: None,
                         kind: match n.kind.as_str() {
                             "call" => UseKind::CallArgument,
                             "return" => UseKind::DeclaredReturn,

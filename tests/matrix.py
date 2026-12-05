@@ -15,6 +15,7 @@ import a64_tables
 import call_matrix
 import field_matrix
 import return_matrix
+import hfa_matrix
 import fp_call_matrix
 import macho_matrix
 import arm_matrix
@@ -290,6 +291,7 @@ def main():
             field_matrix.verify(vra, args.cc, root)
             return_matrix.verify(vra, args.cc, root)
             fp_call_matrix.verify(vra, args.cc, root)
+            hfa_matrix.verify(vra, args.cc, root)
         a64_memory.verify(vra, args.cc, root)
         vector_matrix.verify(vra, args.cc, root)
         # Include a third-party object when a local Capstone static library is available.

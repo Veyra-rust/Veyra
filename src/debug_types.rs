@@ -1,4 +1,5 @@
 //! Source types and declarations recorded by linked DWARF compilation units.
+mod hfa;
 mod layout;
 use crate::{Result, dwarf, image::Image};
 use gimli::{AttributeValue, DebuggingInformationEntry, UnitRef, constants::*};
@@ -211,6 +212,17 @@ impl Index {
         if let Some(AttributeValue::Encoding(enc)) = e.attr_value(DW_AT_encoding) {
             attributes.insert("encoding", json!(enc.static_string()));
         }
+        if matches!(
+            e.attr_value(DW_AT_GNU_vector),
+            Some(AttributeValue::Flag(true))
+        ) {
+            attributes.insert("vector", json!(true));
+        }
+        if let Some(AttributeValue::CallingConvention(cc)) = e.attr_value(DW_AT_calling_convention)
+            && cc == DW_CC_pass_by_reference
+        {
+            attributes.insert("passing_convention", json!("by_reference"));
+        }
         let ty = e.attr_value(DW_AT_type);
         if let Some(AttributeValue::DebugTypesRef(sig)) = &ty {
             attributes.insert("type_signature", json!(sig.0));
@@ -364,58 +376,137 @@ impl Index {
     ) -> Option<crate::calls::Prototype> {
         let chain = self.lineage(id);
         let name = chain.iter().find_map(|r| r.name.clone())?;
-        let return_type = match chain.iter().find_map(|r| r.type_offset) {
-            Some(id) => self.scalar(id)?,
-            None if chain.iter().all(|r| !r.has_type) => crate::calls::Scalar {
-                name: "void".into(),
-                floating_point: false,
-                bits: 0,
+        let ret_id = chain.iter().find_map(|r| r.type_offset);
+        let result_lanes = ret_id.and_then(|i| self.hfa(i)).unwrap_or_default();
+        let scalar_return = ret_id.and_then(|i| self.scalar(i));
+        let recorded_void = chain.iter().all(|r| !r.has_type);
+        let unmapped_return = !recorded_void && scalar_return.is_none() && result_lanes.is_empty();
+        let return_type = scalar_return.or_else(|| {
+            let name = if recorded_void {
+                "void".to_owned()
+            } else {
+                self.type_name(ret_id?, 0)?
+            };
+            let bits = ret_id
+                .and_then(|i| self.declared_size(i))
+                .and_then(|n| n.checked_mul(8)?.try_into().ok())
+                .unwrap_or(0);
+            Some(crate::calls::Scalar {
+                name,
+                bits,
                 pointer: false,
                 pointer_die: None,
-            },
-            None => return None,
-        };
-        let (formals, variadic) = self.formals(&chain);
-        if variadic || formals.len() > 16 {
+                floating_point: false,
+            })
+        });
+        let (children, variadic) = self.formals(&chain);
+        if variadic {
             return None;
         }
-        let mut parameters = Vec::with_capacity(formals.len());
-        let (mut gpr, mut simd) = (0, 0);
-        for (position, child) in formals.into_iter().enumerate() {
+        let mut formals = Vec::new();
+        let mut parameters = Vec::new();
+        let (mut gpr, mut simd, mut next) = (0usize, 0usize, 0usize);
+        let mut all_registers = true;
+        let mut banks_known = true;
+        for (position, child) in children.into_iter().enumerate() {
             let chain = self.lineage(child.offset);
-            let ty = self.scalar(chain.iter().find_map(|r| r.type_offset)?)?;
-            let register = if ty.floating_point {
-                if simd >= 8 {
-                    return None;
+            let name = chain.iter().find_map(|r| r.name.clone());
+            let id = chain.iter().find_map(|r| r.type_offset);
+            let type_name = id.and_then(|i| self.type_name(i, 0));
+            let start = next;
+            let mut mapping = "register";
+            if let Some(ty) = id.and_then(|i| self.scalar(i)) {
+                let reg = if ty.floating_point {
+                    let n = simd;
+                    simd += 1;
+                    (n < 8).then(|| format!("v{n}"))
+                } else {
+                    let n = gpr;
+                    gpr += 1;
+                    abi.args.get(n).map(|r| r.to_string())
+                };
+                if let Some(register) = reg {
+                    parameters.push(crate::calls::Argument {
+                        source_position: Some(position),
+                        abi_register: crate::calls::view(&register, ty.bits),
+                        position: next,
+                        register,
+                        bits: ty.bits,
+                        pointer: ty.pointer,
+                        pointer_die: ty.pointer_die,
+                        name: name.clone(),
+                        type_name: type_name.clone(),
+                        field: None,
+                        offset: None,
+                    });
+                } else {
+                    mapping = if banks_known { "stack" } else { "unmapped" };
                 }
-                simd += 1;
-                format!("v{}", simd - 1)
+                next += 1;
+            } else if let Some(lanes) = id.and_then(|i| self.hfa(i)) {
+                if simd + lanes.len() <= 8 {
+                    for lane in lanes {
+                        let register = format!("v{simd}");
+                        parameters.push(crate::calls::Argument {
+                            source_position: Some(position),
+                            abi_register: crate::calls::view(&register, lane.bits),
+                            position: next,
+                            register,
+                            bits: lane.bits,
+                            pointer: false,
+                            pointer_die: None,
+                            name: name.clone(),
+                            type_name: type_name.clone(),
+                            field: lane.field,
+                            offset: lane.offset,
+                        });
+                        simd += 1;
+                        next += 1;
+                    }
+                } else {
+                    simd = 8;
+                    mapping = if banks_known { "stack" } else { "unmapped" };
+                    next += 1;
+                }
             } else {
-                gpr += 1;
-                abi.args.get(gpr - 1)?.to_string()
-            };
-            parameters.push(crate::calls::Argument {
-                abi_register: crate::calls::view(&register, ty.bits),
+                mapping = "unmapped";
+                next += 1;
+                if let Some(words) = id.and_then(|i| self.composite_gprs(i)) {
+                    gpr = (gpr + words).min(8);
+                } else {
+                    banks_known = false;
+                    simd = 8;
+                    gpr = 8;
+                }
+            }
+            all_registers &= mapping == "register";
+            formals.push(crate::calls::Formal {
+                name,
+                type_name,
                 position,
-                register,
-                bits: ty.bits,
-                pointer: ty.pointer,
-                pointer_die: ty.pointer_die,
-                name: chain.iter().find_map(|r| r.name.clone()),
-                type_name: Some(ty.name),
+                first_operand: start,
+                mapping: mapping.into(),
+                operand_count: if mapping == "register" {
+                    next - start
+                } else {
+                    0
+                },
             });
         }
         Some(crate::calls::Prototype {
+            formals,
+            result_lanes,
+            unmapped_return,
             inferred_fp_result_bits: None,
             source_order_unknown: false,
             name,
             target: pc,
             provenance: "DWARF subprogram entry".into(),
-            complete: true,
-            register_arguments_only: true,
+            complete: all_registers && !unmapped_return,
+            register_arguments_only: all_registers,
             observed_caller_stack: false,
             parameters,
-            return_type: Some(return_type),
+            return_type,
         })
     }
 

@@ -2,7 +2,7 @@ use super::{Index, Record};
 use crate::calls::{Member, PointerLayout, Qualifiers};
 
 impl Index {
-    fn unqualified(&self, mut id: usize, quals: &mut Qualifiers) -> Option<&Record> {
+    pub(super) fn unqualified(&self, mut id: usize, quals: &mut Qualifiers) -> Option<&Record> {
         for _ in 0..32 {
             let r = self.records.get(&id)?;
             match r.kind {
@@ -16,7 +16,7 @@ impl Index {
         None
     }
 
-    fn storage_size(&self, t: &Record, depth: u8) -> Option<u64> {
+    pub(super) fn storage_size(&self, t: &Record, depth: u8) -> Option<u64> {
         if let Some(bytes) = t.byte_size {
             return Some(bytes);
         }

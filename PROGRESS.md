@@ -27,6 +27,8 @@ Veyra can take a compiled function from a file on disk to assembly, a control-fl
 
 ## Verification and distribution
 
+- **ARM64 Mach-O homogeneous floating-point aggregates.** Register-passed and returned aggregates preserve each scalar member through a direct call. A matched dSYM identifies source fields. Without it, a caller consuming two SIMD result lanes supplies evidence for both register values. The compiler fixtures compare lifted behavior with native results for a two-double swap and subtraction and check nested layouts, partial declarations and SIMD register exhaustion. [ABI mapping and JSON](docs/CALLS.md#homogeneous-floating-point-aggregates-on-arm64-mach-o)
+
 - **ARM64 Mach-O floating-point calls.** Fixed-arity scalar declarations map independent integer and SIMD argument registers in source order. Low-lane SSA tracks float and double results, full-vector argument shuffles and the preserved low halves of `v8`–`v15`. The cross-architecture compiler fixtures compare both sides of a noncommutative call with native results. [Behavior and limits](docs/CALLS.md#scalar-floating-point-calls-on-arm64-mach-o)
 
 - **ARM64 Mach-O return values.** Each return records its incoming SSA register value, supporting instructions and any zero test that constrains it. A matched declaration can distinguish an integer, pointer or void result. When two setters compile to identical bytes and leave `x0` untouched, both show the same uncertainty without DWARF. Direct caller observations record the call address, use address and width. [Return evidence](docs/MACHO-PSEUDOCODE.md#return-evidence) · [Compiler fixtures](tests/return_matrix.py)
