@@ -600,7 +600,7 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
         Flow::Return => {
             let mut n = raw_node(i, 0, "return", None, Expr::reg(c.abi.result(), c.bits));
             n.text = Some("ABI return register, result type unknown".into());
-            if matches!(m, "retaa" | "retab") {
+            if matches!(m, "retaa" | "retab" | "retaasppc" | "retabsppc") {
                 let mut guard = raw_node(
                     i,
                     0,

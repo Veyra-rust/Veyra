@@ -13,7 +13,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-const GRAPH: &str = "cfg-11";
+const GRAPH: &str = if cfg!(feature = "legacy-capstone") {
+    "cfg-12"
+} else {
+    "cfg-12-opstone"
+};
 const IR: &str = "ir-8";
 const INDEX: &str = "index-6";
 #[derive(Clone, Debug, Serialize, Deserialize)]

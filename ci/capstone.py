@@ -18,7 +18,7 @@ build = root / "capstone-build"
 subprocess.run(["cmake", "-S", root / "capstone-5.0.9", "-B", build,
                 "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_INSTALL_PREFIX={prefix}", "-DCMAKE_INSTALL_LIBDIR=lib",
                 "-DCAPSTONE_ARCHITECTURE_DEFAULT=OFF", "-DCAPSTONE_ARM_SUPPORT=ON",
-                "-DCAPSTONE_ARM64_SUPPORT=ON", "-DCAPSTONE_X86_SUPPORT=ON", "-DBUILD_SHARED_LIBS=OFF",
+                "-DCAPSTONE_ARM64_SUPPORT=OFF", "-DCAPSTONE_X86_SUPPORT=ON", "-DBUILD_SHARED_LIBS=OFF",
                 "-DCAPSTONE_BUILD_TESTS=OFF", "-DCAPSTONE_BUILD_CSTOOL=OFF",
                 "-DCAPSTONE_BUILD_MACOS_THIN=ON"], check=True)
 subprocess.run(["cmake", "--build", build, "--config", "Release", "--parallel", "4"], check=True)

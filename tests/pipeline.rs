@@ -8,7 +8,7 @@ use std::{
 use tempfile::TempDir;
 use veyra::{
     analysis,
-    decode::{Capstone, Decoder, Flow},
+    decode::{Flow, builtin},
     image::{Image, LoadOptions},
     ir::{self, Expr, Term},
     project::{Project, ProjectStore},
@@ -206,7 +206,7 @@ fn supported_decoders() {
         ("arm32", &[0x1e, 0xff, 0x2f, 0xe1], "bx", Flow::Return),
         ("thumb", &[0x70, 0x47], "bx", Flow::Return),
     ] {
-        let mut d = Capstone::new(arch, false).unwrap();
+        let mut d = builtin(arch, false).unwrap();
         let i = d.decode(bytes, 0x1000).unwrap();
         assert_eq!(i.mnemonic, mnemonic);
         assert_eq!(i.flow, flow);
@@ -623,7 +623,7 @@ fn map_round_trip_and_limits() {
 #[test]
 fn pc_writes_do_not_treat_arithmetic_displacements_as_destinations() {
     // add pc, r0, #4
-    let mut decoder = Capstone::new("arm32", false).unwrap();
+    let mut decoder = builtin("arm32", false).unwrap();
     let i = decoder.decode(&[4, 0xf0, 0x80, 0xe2], 0x1000).unwrap();
     assert_eq!(i.flow, Flow::Jump);
     assert_eq!(i.target, None);

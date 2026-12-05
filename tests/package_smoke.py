@@ -35,6 +35,12 @@ with tempfile.TemporaryDirectory() as temp:
     assert [i["mnemonic"] for i in decoded["instructions"]] == ["mov", "add", "ret"]
     pseudo = json.loads(subprocess.check_output(base + ["decompile", code], cwd=root))
     assert any("return 7;" in line["text"] for line in pseudo["lines"])
+    opstone_licenses, = (exe.parent / "licenses").glob("opstone-*")
+    assert all((opstone_licenses / doc).is_file() for doc in
+               ("LICENSE", "NOTICE", "licenses/Capstone.txt", "licenses/LLVM.txt", "licenses/LLVM-NCSA.txt"))
+    code.write_bytes(bytes.fromhex("80008052000c0011c0035fd6"))
+    a64 = json.loads(subprocess.check_output([exe, "decompile", code, "--raw", "--arch", "arm64", "--json"], cwd=root))
+    assert any("return 7;" in line["text"] for line in a64["lines"])
     if os.name != "nt":
         asm = json.loads(subprocess.check_output([exe, "disasm", sample, "--function", "add_three", "--json"], cwd=root))
         assert asm["instructions"][-1]["flow"] == "return"

@@ -2,7 +2,7 @@
 use crate::{
     Result,
     analysis::{self, Function},
-    decode::{self, Capstone, Decoder},
+    decode::{self, Decoder},
     image::{FileLoader, Image, Loader},
     ir::{Abi, DeadCode, Lifter, NormalizeFlow, Pass, ScalarLifter, Simplify},
     metadata::MetadataParser,
@@ -27,15 +27,18 @@ pub struct Components {
 }
 impl Default for Components {
     fn default() -> Self {
-        fn capstone(arch: &str, big: bool) -> Result<Box<dyn Decoder>> {
-            Ok(Box::new(Capstone::new(arch, big)?))
+        let mut decoders: BTreeMap<String, DecoderFactory> = BTreeMap::new();
+        for arch in ["arm64", "arm64e"] {
+            decoders.insert(arch.into(), decode::builtin);
+        }
+        #[cfg(feature = "legacy-capstone")]
+        for arch in ["arm32", "thumb", "x86", "x86-64"] {
+            decoders.insert(arch.into(), decode::builtin);
         }
         Self {
             revision: "builtins-1".into(),
             loader: Box::new(FileLoader),
-            decoders: ["arm64", "arm64e", "arm32", "thumb", "x86", "x86-64"]
-                .map(|a| (a.into(), capstone as DecoderFactory))
-                .into(),
+            decoders,
             lifter: Box::new(ScalarLifter),
             convention: Abi::select,
             passes: vec![

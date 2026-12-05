@@ -446,6 +446,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "opstone"
+version = "0.1.0"
+source = "git+https://github.com/speedyfriend433/Opstone.git?rev=06ea3a14d01f4258398bde6412cc8be6e5085265#06ea3a14d01f4258398bde6412cc8be6e5085265"
+
+[[package]]
 name = "pdb2"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -757,6 +762,7 @@ dependencies = [
  "libloading",
  "memmap2",
  "object",
+ "opstone",
  "pdb2",
  "pkg-config",
  "rayon",

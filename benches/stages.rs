@@ -3,7 +3,7 @@ use std::{fs, hint::black_box, time::Instant};
 use tempfile::TempDir;
 use veyra::{
     analysis,
-    decode::{Capstone, Decoder},
+    decode::builtin,
     image::{Image, LoadOptions},
     ir,
     render::{CLike, Renderer},
@@ -43,7 +43,7 @@ fn main() {
         black_box(Image::open(&path, &opts).unwrap());
     });
     let image = Image::open(&path, &opts).unwrap();
-    let mut d = Capstone::new("x86-64", false).unwrap();
+    let mut d = builtin("x86-64", false).unwrap();
     measure("normalized_decode", 160000, || {
         let mut pos = 0;
         while pos < data.len() {

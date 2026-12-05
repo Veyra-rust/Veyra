@@ -1,3 +1,7 @@
+#[cfg(not(feature = "legacy-capstone"))]
+fn main() {}
+
+#[cfg(feature = "legacy-capstone")]
 fn main() {
     println!("cargo:rerun-if-changed=native/decoder.c");
     println!("cargo:rerun-if-changed=native/bridge.h");

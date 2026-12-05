@@ -1,6 +1,8 @@
 # Third-party attribution
 
-Veyra uses Capstone 5 for instruction decoding and SQLite 3 for the project store. Capstone includes LLVM-derived decoder tables. The native license notices accompany this tree. [Capstone notice](licenses/Capstone.txt) · [LLVM notice](licenses/Capstone-LLVM.txt) · [SQLite public domain dedication](https://sqlite.org/copyright.html)
+Veyra uses Opstone for ARM64 and ARM64e decoding. Cargo pins commit `06ea3a1`. Release archives include Opstone’s BSD license, its notice, and the complete Capstone and LLVM notices for the derived tables and decoder. [Opstone source and notices](https://github.com/speedyfriend433/Opstone/tree/06ea3a14d01f4258398bde6412cc8be6e5085265)
+
+The default build uses Capstone 5 for x86, x86-64, ARM32 and Thumb. SQLite 3 provides the project store. Capstone includes LLVM-derived decoder tables. The native license notices accompany this tree. [Capstone notice](licenses/Capstone.txt) · [LLVM notice](licenses/Capstone-LLVM.txt) · [SQLite public domain dedication](https://sqlite.org/copyright.html)
 
 Cargo.lock records the following resolved packages, including build tools, tests and target-specific dependencies. License expressions come from the manifests distributed with those packages.
 

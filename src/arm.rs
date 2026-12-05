@@ -61,6 +61,7 @@ pub enum Condition {
     Le,
 }
 impl Condition {
+    #[cfg(feature = "legacy-capstone")]
     pub(crate) fn decode(raw: u8) -> Option<Self> {
         use Condition::*;
         [Eq, Ne, Hs, Lo, Mi, Pl, Vs, Vc, Hi, Ls, Ge, Lt, Gt, Le]

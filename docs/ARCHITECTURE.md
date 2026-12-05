@@ -6,7 +6,7 @@ The `veyra` crate owns the image model and analysis algorithms. `vra` parses a c
 | --- | --- |
 | image, headers, discovery | Map the file, select a slice, normalize addresses, seed functions from recorded metadata |
 | metadata, runtime | Inspect format-specific records, resolve selected language descriptors, look up DWARF lines |
-| decode, native/decoder.c | Own one Capstone handle and reusable instruction slot per decoder. Translate C unions into typed Rust operands |
+| decode | Select Opstone for ARM64 and ARM64e through the same factory in the CLI, library and component registry. Normalize typed operands, access flags, vector shapes and control transfers. The optional native adapter supplies the x86 and AArch32 families. |
 | analysis, graph | Follow the reachable instructions, form blocks, classify edges, compute graph properties |
 | ir, frame, types | Lift scalar semantics, rename values, track machine effects, infer entry-relative stack offsets and parameter evidence |
 | render | Reconstruct supported control structures and retain line provenance |
