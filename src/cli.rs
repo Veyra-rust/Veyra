@@ -418,9 +418,15 @@ fn debug_declarations(e: &Engine, o: &Options, address: Option<u64>) -> Result<V
     let companion = o
         .debug_file
         .as_ref()
-        .map(|p| metadata::debug_companion_with_mode(&e.image, p, o.input_mode))
+        .map(|p| crate::dwarf::Companion::open(&e.image, p, o.input_mode))
         .transpose()?;
-    let image = companion.as_ref().unwrap_or(&e.image);
+    let image = match &companion {
+        Some(crate::dwarf::Companion::Split(map)) => {
+            return crate::debug_types::Index::split(&e.image, map, address);
+        }
+        Some(crate::dwarf::Companion::Linked(image)) => image.as_ref(),
+        None => &e.image,
+    };
     if image.header.format == "Raw" {
         return Ok(json!([]));
     }
@@ -428,11 +434,7 @@ fn debug_declarations(e: &Engine, o: &Options, address: Option<u64>) -> Result<V
         return Err("DWARF declaration lookup requires a linked image".into());
     }
     let index = crate::debug_types::Index::read(image, address)?;
-    Ok(if address.is_some() {
-        index.signatures()
-    } else {
-        index.catalog()
-    })
+    Ok(Value::Array(index.rows(address)))
 }
 fn disassembly<'a>(
     e: &Engine,
@@ -454,12 +456,18 @@ fn disassembly<'a>(
         .debug_file
         .as_ref()
         .filter(|_| pdb.is_none())
-        .map(|p| metadata::debug_companion_with_mode(&e.image, p, o.input_mode))
+        .map(|p| crate::dwarf::Companion::open(&e.image, p, o.input_mode))
         .transpose()?;
+    let source_image = match &companion {
+        Some(crate::dwarf::Companion::Split(map)) => {
+            crate::dwarf::visit_split(&e.image, map, |_, _| Ok(()))?;
+            &e.image
+        }
+        Some(crate::dwarf::Companion::Linked(image)) => image.as_ref(),
+        None => &e.image,
+    };
     let source = if o.source && pdb.is_none() {
-        Some(metadata::SourceMap::new(
-            companion.as_ref().unwrap_or(&e.image),
-        )?)
+        Some(metadata::SourceMap::new(source_image)?)
     } else {
         None
     };

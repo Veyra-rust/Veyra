@@ -113,6 +113,16 @@ The CLI and shell stream built-in `symbols`, `sections` and `strings` rows as th
 
 `vra signature FILE --function NAME --json` returns the ABI-inferred register signature and the DWARF declarations whose recorded address ranges cover the selected address. Declarations include named parameters, type references, return type and the variadic marker. `vra decompile FILE --function NAME --source --json` includes the same declarations alongside the pseudocode. All three commands accept `--debug-file` for a matching linked companion. Source queries support ordinary, zlib and Zstandard-compressed DWARF sections. Expansion is limited to 128 MiB per section and 512 MiB per query.
 
+For linked ELF split DWARF, supply the individual `.dwo` or the `.dwp` package explicitly.
+
+```sh
+vra types ./program --debug-file ./main.dwo --json
+vra signature ./program --function score --debug-file ./program.dwp --json
+vra disasm ./program --function score --debug-file ./program.dwp --json
+```
+
+Veyra matches compilation-unit IDs against the executable. A partial package contributes declarations only for the matching units it contains. An unrelated file fails the query. Each type or signature row carries a hexadecimal `dwo_id`. Interpret its offsets, including nested type references, within that unit. Source lines come from the linked skeleton. References to separate type units retain their type signature when available.
+
 ## Load a native metadata command
 
 Available on main after the v0.1.0 tag. Use `--plugin PATH` to load a trusted native extension. Repeat it for additional libraries. The extension command appears in help and in shell command completion when the image is open. Supply paths on the command line or with the shell's `open` command. Plugin paths apply to that invocation and are never read from the binary or saved project.

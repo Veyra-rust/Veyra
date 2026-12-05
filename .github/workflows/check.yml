@@ -20,7 +20,7 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             sudo apt-get update
-            sudo apt-get install -y clang lld libsqlite3-dev pkg-config
+            sudo apt-get install -y clang lld llvm libsqlite3-dev pkg-config
           else
             brew install lld
             echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"

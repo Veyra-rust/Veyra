@@ -333,13 +333,16 @@ pub fn debug_companion_with_mode(
     path: &std::path::Path,
     mode: crate::image::InputMode,
 ) -> Result<Image> {
-    let companion = Image::open_with_mode(
-        path,
+    linked_companion(image, crate::image::map_file(path, mode)?)
+}
+pub(crate) fn linked_companion(image: &Image, map: memmap2::Mmap) -> Result<Image> {
+    use crate::image::Loader;
+    let companion = crate::image::FileLoader.load(
+        map,
         &crate::image::LoadOptions {
             arch: Some(image.header.arch.clone()),
             ..Default::default()
         },
-        mode,
     )?;
     let f = image.object()?;
     let dbg = companion.object()?;

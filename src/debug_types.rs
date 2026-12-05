@@ -35,6 +35,12 @@ fn ref_offset(
 }
 
 #[derive(Default)]
+struct Budget {
+    visited: usize,
+    name_bytes: usize,
+}
+
+#[derive(Default)]
 pub(crate) struct Index {
     records: BTreeMap<usize, Record>,
     selected: Vec<usize>,
@@ -45,70 +51,97 @@ impl Index {
         let dwarf = dwarf::load(image)?;
         let mut units = dwarf.units();
         let mut index = Self::default();
-        let mut visited = 0;
-        let mut name_bytes: usize = 0;
+        let mut budget = Budget::default();
+        let mut count = 0;
         while let Some(header) = units.next()? {
+            crate::bounded(count)?;
+            count += 1;
             let unit = dwarf.unit(header)?;
-            let unit = unit.unit_ref(&dwarf);
-            let mut parents = Vec::new();
-            let mut entries = unit.entries();
-            while let Some(entry) = entries.next_dfs()? {
-                crate::bounded(visited)?;
-                visited += 1;
-                let depth = usize::try_from(entry.depth())?;
-                if depth > 2048 || depth > parents.len() {
-                    return Err("invalid or excessive DWARF nesting".into());
-                }
-                parents.truncate(depth);
-                let parent = parents.last().copied().flatten();
-                let tag = entry.tag();
-                let kind = tag
-                    .static_string()
-                    .unwrap_or("")
-                    .trim_start_matches("DW_TAG_");
-                if !(kind.ends_with("_type")
-                    || [
-                        DW_TAG_typedef,
-                        DW_TAG_subprogram,
-                        DW_TAG_formal_parameter,
-                        DW_TAG_unspecified_parameters,
-                        DW_TAG_member,
-                        DW_TAG_inheritance,
-                        DW_TAG_enumerator,
-                    ]
-                    .contains(&tag))
-                {
-                    parents.push(None);
-                    continue;
-                }
-                let Some(offset) = entry
-                    .offset()
-                    .to_debug_info_offset(&unit.header)
-                    .map(|o| o.0)
-                else {
-                    parents.push(None);
-                    continue;
-                };
-                let record = Self::record(unit, entry, offset, kind, &mut name_bytes)?;
-                if tag == DW_TAG_subprogram
-                    && let Some(pc) = address
-                {
-                    let mut ranges = unit.die_ranges(entry)?;
-                    while let Some(range) = ranges.next()? {
-                        if (range.begin..range.end).contains(&pc) {
-                            index.selected.push(offset);
-                            break;
-                        }
-                    }
-                }
-                index.records.insert(offset, record);
-                if let Some(node) = parent.and_then(|p| index.records.get_mut(&p)) {
-                    node.children.push(offset);
-                }
-                parents.push(Some(offset));
-            }
+            index.read_unit(unit.unit_ref(&dwarf), address, &mut budget)?;
         }
         Ok(index)
+    }
+
+    pub fn split(image: &Image, bytes: &[u8], address: Option<u64>) -> Result<Value> {
+        let mut rows = Vec::new();
+        let mut budget = Budget::default();
+        dwarf::visit_split(image, bytes, |id, unit| {
+            let mut index = Self::default();
+            index.read_unit(unit, address, &mut budget)?;
+            let dwo_id = format!("{id:016x}");
+            for mut row in index.rows(address) {
+                row["dwo_id"] = json!(dwo_id);
+                rows.push(row);
+            }
+            Ok(())
+        })?;
+        Ok(Value::Array(rows))
+    }
+
+    fn read_unit(
+        &mut self,
+        unit: Unit<'_, '_>,
+        address: Option<u64>,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let mut parents = Vec::new();
+        let mut entries = unit.entries();
+        while let Some(entry) = entries.next_dfs()? {
+            crate::bounded(budget.visited)?;
+            budget.visited += 1;
+            let depth = usize::try_from(entry.depth())?;
+            if depth > 2048 || depth > parents.len() {
+                return Err("invalid or excessive DWARF nesting".into());
+            }
+            parents.truncate(depth);
+            let parent = parents.last().copied().flatten();
+            let tag = entry.tag();
+            let kind = tag
+                .static_string()
+                .unwrap_or("")
+                .trim_start_matches("DW_TAG_");
+            if !(kind.ends_with("_type")
+                || [
+                    DW_TAG_typedef,
+                    DW_TAG_subprogram,
+                    DW_TAG_formal_parameter,
+                    DW_TAG_unspecified_parameters,
+                    DW_TAG_member,
+                    DW_TAG_inheritance,
+                    DW_TAG_enumerator,
+                ]
+                .contains(&tag))
+            {
+                parents.push(None);
+                continue;
+            }
+            let Some(offset) = entry
+                .offset()
+                .to_debug_info_offset(&unit.header)
+                .map(|o| o.0)
+            else {
+                parents.push(None);
+                continue;
+            };
+            let record = Self::record(unit, entry, offset, kind, &mut budget.name_bytes)?;
+            if tag == DW_TAG_subprogram
+                && let Some(pc) = address
+            {
+                let mut ranges = unit.die_ranges(entry)?;
+                while let Some(range) = ranges.next()? {
+                    if (range.begin..range.end).contains(&pc) {
+                        self.selected.push(offset);
+                        break;
+                    }
+                }
+            }
+            self.records.insert(offset, record);
+            if let Some(node) = parent.and_then(|p| self.records.get_mut(&p)) {
+                node.children.push(offset);
+            }
+            parents.push(Some(offset));
+        }
+        Ok(())
     }
 
     fn record<'data>(
@@ -215,23 +248,29 @@ impl Index {
         })
     }
 
-    pub fn catalog(&self) -> Value {
-        Value::Array(
-            self.records
-                .values()
-                .filter(|r| r.kind.ends_with("_type") || r.kind == "typedef")
-                .map(|r| {
-                    let mut item = json!(r);
-                    item["children"] = json!(
-                        r.children
-                            .iter()
-                            .filter_map(|id| self.records.get(id))
-                            .collect::<Vec<_>>()
-                    );
-                    item
-                })
-                .collect(),
-        )
+    pub fn rows(&self, address: Option<u64>) -> Vec<Value> {
+        if address.is_some() {
+            self.signatures()
+        } else {
+            self.catalog()
+        }
+    }
+
+    fn catalog(&self) -> Vec<Value> {
+        self.records
+            .values()
+            .filter(|r| r.kind.ends_with("_type") || r.kind == "typedef")
+            .map(|r| {
+                let mut item = json!(r);
+                item["children"] = json!(
+                    r.children
+                        .iter()
+                        .filter_map(|id| self.records.get(id))
+                        .collect::<Vec<_>>()
+                );
+                item
+            })
+            .collect()
     }
 
     fn declared_value(&self, chain: &[&Record]) -> Value {
@@ -240,41 +279,39 @@ impl Index {
             "type_name":ty.and_then(|id| self.type_name(id,0))})
     }
 
-    pub fn signatures(&self) -> Value {
-        Value::Array(
-            self.selected
-                .iter()
-                .map(|&id| {
-                    let chain = self.lineage(id);
-                    let mut item = self.declared_value(&chain);
-                    let has_params = |r: &&Record| {
-                        r.children.iter().any(|id| {
-                            self.records.get(id).is_some_and(|c| {
-                                matches!(c.kind, "formal_parameter" | "unspecified_parameters")
-                            })
+    fn signatures(&self) -> Vec<Value> {
+        self.selected
+            .iter()
+            .map(|&id| {
+                let chain = self.lineage(id);
+                let mut item = self.declared_value(&chain);
+                let has_params = |r: &&Record| {
+                    r.children.iter().any(|id| {
+                        self.records.get(id).is_some_and(|c| {
+                            matches!(c.kind, "formal_parameter" | "unspecified_parameters")
                         })
-                    };
-                    let params = chain
-                        .iter()
-                        .copied()
-                        .find(has_params)
-                        .into_iter()
-                        .flat_map(|r| &r.children)
-                        .filter_map(|id| self.records.get(id))
-                        .filter(|r| r.kind == "formal_parameter")
-                        .map(|r| self.declared_value(&self.lineage(r.offset)))
-                        .collect::<Vec<_>>();
-                    item["parameters"] = json!(params);
-                    item["variadic"] = json!(chain.iter().flat_map(|r| &r.children).any(|id| {
-                        self.records
-                            .get(id)
-                            .is_some_and(|c| c.kind == "unspecified_parameters")
-                    }));
-                    item["offset"] = json!(id);
-                    item["provenance"] = json!("DWARF subprogram address range");
-                    item
-                })
-                .collect(),
-        )
+                    })
+                };
+                let params = chain
+                    .iter()
+                    .copied()
+                    .find(has_params)
+                    .into_iter()
+                    .flat_map(|r| &r.children)
+                    .filter_map(|id| self.records.get(id))
+                    .filter(|r| r.kind == "formal_parameter")
+                    .map(|r| self.declared_value(&self.lineage(r.offset)))
+                    .collect::<Vec<_>>();
+                item["parameters"] = json!(params);
+                item["variadic"] = json!(chain.iter().flat_map(|r| &r.children).any(|id| {
+                    self.records
+                        .get(id)
+                        .is_some_and(|c| c.kind == "unspecified_parameters")
+                }));
+                item["offset"] = json!(id);
+                item["provenance"] = json!("DWARF subprogram address range");
+                item
+            })
+            .collect()
     }
 }

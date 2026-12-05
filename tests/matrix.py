@@ -12,6 +12,7 @@ import tempfile
 
 import arm_matrix
 import pdb_matrix
+import split_matrix
 import vector_matrix
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -257,6 +258,7 @@ def main():
                 arm_matrix.verify(vra, args.cc, linker, root)
                 verify_stripped_dispatch(vra, args.cc, linker, root)
                 verify_debug_declarations(vra, args.cc, linker, root)
+                split_matrix.verify(vra, args.cc, linker, root, args.require_linked)
                 run(linker, "-e", "entry", "-o", out, objects[TARGETS[0][0]])
                 lines = inspect(vra, "disasm", out, "--function", "add_three", "--source")
                 assert any((i.get("source") or {}).get("line") for i in lines["instructions"])
