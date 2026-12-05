@@ -14,6 +14,12 @@ The `veyra` crate owns the image model and analysis algorithms. `vra` parses a c
 | project | Store versioned image state, annotations and bounded derived records in SQLite |
 | cli, shell | Dispatch queries, format rows, manage terminal editing, completion and persistent history |
 
+## Opstone integration
+
+`decode::builtin` adapts Opstone’s typed operands and rendered assembly. ARM64e enables Opstone’s Apple-specific encodings. Both modes pass the image’s instruction byte order to the decoder. The adapter maps PC-relative literal loads to absolute addresses and separates a post-index memory access from its base update. Opstone can flag architecturally suspect encodings. Veyra treats these as decode failures during traversal. [Adapter](../src/decode/opstone.rs) · [Opstone tests](../tests/opstone.rs)
+
+The remaining decoder migration follows Opstone’s architecture coverage. A new x86 backend needs to expose instruction length, register widths, implicit flag writes, direct targets and memory addressing including segments. ARM32 and Thumb also need condition codes, PC writes, instruction-set changes and enough state for Thumb IT blocks. The existing matrix checks those fields through disassembly, graphs and IR. New decoder behavior requires a fresh graph cache revision. [Compiler matrix](../tests/matrix.py) · [ARM and Thumb fixtures](../tests/arm_matrix.py)
+
 ## Image lifetime and addresses
 
 The mapping is read-only. The input file must remain unmodified for its lifetime. The `object` crate reads format structures from borrowed slices. Owned layout records hold stable section, symbol and relocation metadata. A sorted executable-section index resolves instruction bytes with a binary search. Short sections expose their available file-backed prefix where the container remains parseable. Unavailable metadata can produce diagnostics or a load error.

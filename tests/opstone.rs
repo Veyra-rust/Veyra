@@ -33,6 +33,24 @@ fn branch_addresses_use_the_requested_pc_and_only_direct_targets() {
 }
 
 #[test]
+fn selects_opstones_apple_encoding_option_for_arm64e() {
+    let word = 0x0020_101fu32;
+    for big in [false, true] {
+        let bytes = if big {
+            word.to_be_bytes()
+        } else {
+            word.to_le_bytes()
+        };
+        assert!(builtin("arm64", big).unwrap().decode(&bytes, 0).is_none());
+        let apple = builtin("arm64e", big).unwrap().decode(&bytes, 0).unwrap();
+        assert_eq!(
+            (apple.mnemonic.as_str(), apple.arguments.as_str()),
+            ("ldx", "xzr")
+        );
+    }
+}
+
+#[test]
 fn exposes_alias_operands_and_separates_memory_writeback_from_tied_registers() {
     let mut decoder = builtin("arm64", false).unwrap();
     let mut decode = |word: u32| decoder.decode(&word.to_le_bytes(), 0x1000).unwrap();
