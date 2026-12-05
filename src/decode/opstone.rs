@@ -94,7 +94,10 @@ fn operand(op: &opstone::aarch64::Operand) -> Operand {
             }
             Arg::Reg { name }
         }
-        OperandValue::Immediate(value) => Arg::Imm { value },
+        OperandValue::Immediate(value) => {
+            reg_transform = transform(op);
+            Arg::Imm { value }
+        }
         OperandValue::Memory(mem) => {
             let mut scale = 1;
             let mut index_extend = None;

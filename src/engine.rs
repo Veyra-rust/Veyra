@@ -14,9 +14,9 @@ use std::{
     path::Path,
 };
 const GRAPH: &str = if cfg!(feature = "legacy-capstone") {
-    "cfg-12"
+    "cfg-13"
 } else {
-    "cfg-12-opstone"
+    "cfg-13-opstone"
 };
 const IR: &str = "ir-8";
 const INDEX: &str = "index-6";
@@ -77,21 +77,43 @@ impl Engine {
         let map = crate::image::map_file(path, mode)?;
         let mut project = db
             .map(|p| {
-                (components.storage)(
-                    p,
-                    format!(
-                        "{}/{:?}/{}/{}",
-                        crate::image::project_digest(&map)?,
-                        o.arch,
-                        o.raw,
-                        o.base
-                    ),
-                )
+                let digest = crate::image::project_digest(&map)?;
+                let old_id = |arch: Option<&str>| format!("{digest}/{arch:?}/{}/{}", o.raw, o.base);
+                if !o.raw
+                    && let Some(rows) = crate::image::universal::directory(&map)?
+                        .or_else(|| crate::image::universal::thin(&map).map(|s| vec![s]))
+                {
+                    let selected = crate::image::universal::select(&rows, o)?;
+                    let index = selected.index.unwrap();
+                    let thumb = o.arch.as_deref() == Some("thumb");
+                    let id = format!(
+                        "{digest}/macho-slice/{index}/{}",
+                        if thumb { "thumb" } else { "native" }
+                    );
+                    let mut store = (components.storage)(p, id)?;
+                    let mut aliases = Vec::new();
+                    if index == 0 && !thumb {
+                        aliases.push(old_id(None));
+                    }
+                    if rows.iter().position(|s| s.arch == selected.arch) == Some(index) && !thumb {
+                        aliases.push(old_id(Some(&selected.arch)));
+                    }
+                    if thumb && rows.len() == 1 {
+                        aliases.push(old_id(Some("thumb")));
+                    }
+                    store.adopt_annotations(&aliases)?;
+                    Ok(store)
+                } else {
+                    if o.slice.is_some() {
+                        return Err("--slice requires Mach-O input".into());
+                    }
+                    (components.storage)(p, old_id(o.arch.as_deref()))
+                }
             })
             .transpose()?;
         let cached = project
             .as_ref()
-            .map(|p| p.read("loader-5", &components.revision))
+            .map(|p| p.read("loader-6", &components.revision))
             .transpose()?
             .flatten()
             .and_then(|v| serde_json::from_slice::<crate::image::Layout>(&v).ok());
@@ -103,7 +125,7 @@ impl Engine {
             if let Some(p) = &mut project {
                 p.remember(&i.header)?;
                 p.write(
-                    "loader-5",
+                    "loader-6",
                     &components.revision,
                     &serde_json::to_vec(i.layout())?,
                 )?

@@ -14,6 +14,10 @@ pub trait Storage {
     fn write_batch(&mut self, stage: &str, rows: &[(&str, &[u8])]) -> Result<()>;
 }
 pub trait ProjectStore: Storage {
+    /// Import annotations from older keys that identified the same physical slice.
+    fn adopt_annotations(&mut self, _aliases: &[String]) -> Result<()> {
+        Ok(())
+    }
     fn remember(&self, header: &Header) -> Result<()>;
     fn annotations(&self, kind: &str) -> Result<BTreeMap<u64, String>>;
     fn annotate(&mut self, address: u64, kind: &str, value: &str) -> Result<()>;
@@ -61,6 +65,27 @@ impl Project {
     }
 }
 impl ProjectStore for Project {
+    fn adopt_annotations(&mut self, aliases: &[String]) -> Result<()> {
+        if aliases.is_empty() || self.setting("migrated_slice")?.is_some() {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for alias in aliases {
+            tx.execute("INSERT OR IGNORE INTO annotations SELECT ?1,address,kind,value FROM annotations a WHERE image=?2 AND (kind!='name' OR NOT EXISTS (SELECT 1 FROM annotations b WHERE b.image=?1 AND b.kind='name' AND b.value=a.value))", params![self.id, alias])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO settings SELECT ?1,key,value FROM settings WHERE image=?2",
+                params![self.id, alias],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO settings VALUES(?1,'migrated_slice','1')",
+            [&self.id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
     fn remember(&self, header: &Header) -> Result<()> {
         self.db.execute(
             "INSERT OR IGNORE INTO images(id,metadata) VALUES(?1,?2)",

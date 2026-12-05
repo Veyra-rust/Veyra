@@ -7,21 +7,16 @@ use gimli::{BaseAddresses, CieOrFde, EhFrame, RunTimeEndian, UnwindSection};
 use object::{NameOrOrdinal, Object, ObjectSection};
 use std::collections::BTreeMap;
 
-pub(crate) fn linked(
+pub(crate) fn exports(
     f: &object::File<'_>,
     sections: &[Section],
     starts: &mut BTreeMap<u64, String>,
     symbols: &mut Vec<Symbol>,
+    source: Option<crate::macho::NameSource>,
 ) -> Result<()> {
-    let mut executable: Vec<_> = sections.iter().filter(|s| s.executable).collect();
-    executable.sort_by_key(|s| s.address);
-    let code = |a: u64| {
-        executable
-            .partition_point(|s| s.address <= a)
-            .checked_sub(1)
-            .is_some_and(|n| a - executable[n].address < executable[n].size)
-    };
-    for item in f.exports()? {
+    let code = code_lookup(sections);
+    for (index, item) in f.exports()?.enumerate() {
+        bounded(index)?;
         let e = item?;
         if let object::ExportTarget::Address { address } = e.target()
             && code(address)
@@ -33,6 +28,7 @@ pub(crate) fn linked(
             bounded(symbols.len())?;
             // Executable-section exports are function candidates, including PE exports without COFF symbols.
             symbols.push(Symbol {
+                source,
                 name,
                 address: Some(address),
                 size: 0,
@@ -46,6 +42,14 @@ pub(crate) fn linked(
                 .or_insert_with(|| "executable export (inferred)".into());
         }
     }
+    Ok(())
+}
+pub(crate) fn linked(
+    f: &object::File<'_>,
+    sections: &[Section],
+    starts: &mut BTreeMap<u64, String>,
+) -> Result<()> {
+    let code = code_lookup(sections);
     if let object::File::Pe64(pe) = f
         && f.architecture() == object::Architecture::X86_64
         && let Some(d) = pe.data_directory(3)
@@ -98,4 +102,15 @@ pub(crate) fn linked(
         }
     }
     Ok(())
+}
+
+fn code_lookup(sections: &[Section]) -> impl Fn(u64) -> bool + '_ {
+    let mut executable: Vec<_> = sections.iter().filter(|s| s.executable).collect();
+    executable.sort_by_key(|s| s.address);
+    move |a: u64| {
+        executable
+            .partition_point(|s| s.address <= a)
+            .checked_sub(1)
+            .is_some_and(|n| a - executable[n].address < executable[n].size)
+    }
 }

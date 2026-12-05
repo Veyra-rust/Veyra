@@ -14,19 +14,19 @@ use std::collections::BTreeMap;
 pub(super) fn recover(
     data: &[u8],
     options: &LoadOptions,
-    original: object::Error,
+    original: crate::Error,
 ) -> Result<Layout> {
     match FileKind::parse(data)? {
         FileKind::Elf32 => layout::<elf::FileHeader32<Endianness>>(data, options, original),
         FileKind::Elf64 => layout::<elf::FileHeader64<Endianness>>(data, options, original),
-        _ => Err(original.into()),
+        _ => Err(original),
     }
 }
 
 fn layout<E: FileHeader>(
     data: &[u8],
     options: &LoadOptions,
-    original: object::Error,
+    original: crate::Error,
 ) -> Result<Layout> {
     let h = E::parse(data)?;
     let e = h.endian()?;
@@ -36,19 +36,19 @@ fn layout<E: FileHeader>(
         || h.e_shoff(e).into() == 0
         || h.sections(e, data).is_ok()
     {
-        return Err(original.into());
+        return Err(original);
     }
     let kind = match h.e_type(e) {
         elf::ET_EXEC => "Executable",
         elf::ET_DYN => "Dynamic",
-        _ => return Err(original.into()),
+        _ => return Err(original),
     };
     let arch = match (h.e_machine(e), h.is_type_64()) {
         (elf::EM_ARM, false) => "arm32",
         (elf::EM_AARCH64, true) => "arm64",
         (elf::EM_386, false) => "x86",
         (elf::EM_X86_64, true) => "x86-64",
-        _ => return Err(original.into()),
+        _ => return Err(original),
     };
     let requested = options.arch.as_deref().unwrap_or(arch);
     if requested != arch && !(arch == "arm32" && requested == "thumb") {
@@ -95,7 +95,7 @@ fn layout<E: FileHeader>(
         });
     }
     if !sections.iter().any(|s| s.file_size > 0) {
-        return Err(original.into());
+        return Err(original);
     }
     let mut starts = BTreeMap::new();
     let mut markers = Markers::default();
@@ -120,6 +120,7 @@ fn layout<E: FileHeader>(
             && arch != "arm64"
             && !(arch == "arm32" && h.e_flags(e).0 & elf::EF_ARM_BE8.0 != 0),
         header: Header {
+            macho_exports: None,
             format: "Elf".into(),
             arch: requested.into(),
             kind: kind.into(),
@@ -130,6 +131,7 @@ fn layout<E: FileHeader>(
                 arch: requested.into(),
                 offset: 0,
                 size: data.len() as u64,
+                ..Default::default()
             },
             slices: vec![],
             flags: format!("{:?}", h.e_flags(e)),

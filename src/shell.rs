@@ -99,6 +99,7 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
         defaults.db = Some(state.join("analysis.sqlite"))
     }
     let mut engine = None;
+    let mut current_path = initial.map(str::to_owned);
     let mut seek = None;
     let mut ed = Editor::<Help, DefaultHistory>::new()?;
     ed.set_helper(Some(Help::default()));
@@ -192,7 +193,17 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
         crate::analysis::CANCEL.store(false, Ordering::Relaxed);
         ed.add_history_entry(line)?;
         let result = (|| -> Result<bool> {
-            let (words, o) = cli::parse(shell_words::split(line)?, defaults.clone())?;
+            let tokens = shell_words::split(line)?;
+            let mut base = defaults.clone();
+            let selects = tokens
+                .iter()
+                .take_while(|t| t.as_str() != "--")
+                .any(|t| matches!(t.as_str(), "--arch" | "--slice"));
+            if selects || (!base.load.raw && tokens.first().is_some_and(|t| t == "open")) {
+                base.load.arch = None;
+                base.load.slice = None;
+            }
+            let (words, o) = cli::parse(tokens, base)?;
             let (cmd, args) = words.split_first().ok_or("missing command")?;
             o.validate_range(cmd)?;
             if cmd != "open" && o.plugins != defaults.plugins {
@@ -214,12 +225,26 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
                         return Err("open requires one path".into());
                     }
                     let (e, a) = open(&args[0], &o)?;
+                    defaults.load = o.load.clone();
+                    defaults.db = o.db.clone();
+                    defaults.plugins = o.plugins.clone();
+                    defaults.input_mode = o.input_mode;
+                    current_path = Some(args[0].clone());
                     saved_options(&e, &mut defaults)?;
                     update(&mut ed, &e);
                     engine = Some(e);
                     seek = a
                 }
                 _ => {
+                    if selects {
+                        let path = current_path.as_deref().ok_or("open a binary first")?;
+                        let (e, a) = open(path, &o)?;
+                        saved_options(&e, &mut defaults)?;
+                        defaults.load = o.load.clone();
+                        update(&mut ed, &e);
+                        seek = a;
+                        engine = Some(e);
+                    }
                     let e = engine.as_mut().ok_or("open a binary first")?;
                     match cmd.as_str() {
                         "seek" => {

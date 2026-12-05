@@ -14,7 +14,7 @@ fn name(s: NameOrOrdinal<&[u8]>) -> String {
         NameOrOrdinal::Ordinal(i) => format!("#{i}"),
     }
 }
-fn mach<M: MachHeader>(m: &MachOFile<'_, M>, cmd: &str, offset: u64) -> Result<Value> {
+fn mach<M: MachHeader>(m: &MachOFile<'_, M>, cmd: &str) -> Result<Value> {
     let mut rows = vec![];
     let e = m.endian();
     let segs = m.segments().collect::<Vec<_>>();
@@ -24,11 +24,6 @@ fn mach<M: MachHeader>(m: &MachOFile<'_, M>, cmd: &str, offset: u64) -> Result<V
         .map(|s| s.address());
     let mut commands = m.macho_load_commands()?;
     while let Some(c) = commands.next()? {
-        if cmd == "commands" {
-            bounded(rows.len())?;
-            rows.push(json!({"command":format!("{:?}",c.cmd()),"size":c.cmdsize(),"file_offset":offset+c.offset()}));
-            continue;
-        }
         if let Some(d) = c.dyld_chained_fixups()? {
             let fix = d.chained_fixups(e, m.data())?;
             for s in fix.segments(e)? {
@@ -209,6 +204,9 @@ pub fn inspect(image: &Image, command: &str) -> Result<Value> {
             }
             return Ok(json!({"header":header,"warnings":image.warnings}));
         }
+        "commands" if image.header.slice.cpu_type.is_some() => {
+            return crate::macho::commands(image.data(), &image.header);
+        }
         "sections" => return Ok(json!(image.sections)),
         "symbols" => return Ok(json!(image.symbols)),
         "metadata" => return runtime(image),
@@ -237,11 +235,23 @@ pub fn inspect(image: &Image, command: &str) -> Result<Value> {
             }
         }
         "exports" => {
+            if let Some(s) = &image.header.macho_exports {
+                if let Some(err) = &s.diagnostic {
+                    return Err(err.clone().into());
+                }
+                if s.status == crate::macho::ExportStatus::Empty {
+                    return Ok(json!([]));
+                }
+            }
             for x in f.exports()? {
                 bounded(rows.len())?;
                 let x = x?;
-                rows.push(json!({"name":name(x.name()),"target":format!("{:?}",x.target()),
-            "address":match x.target(){object::ExportTarget::Address{address}=>Some(address),_=>None},"weak":x.is_weak()}));
+                let mut row = json!({"name":name(x.name()),"target":format!("{:?}",x.target()),
+            "address":match x.target(){object::ExportTarget::Address{address}=>Some(address),_=>None},"weak":x.is_weak()});
+                if let Some(s) = &image.header.macho_exports {
+                    row["source"] = json!(s.source());
+                }
+                rows.push(row);
             }
         }
         "libraries" => {
@@ -283,8 +293,8 @@ pub fn inspect(image: &Image, command: &str) -> Result<Value> {
             }
         }
         "commands" | "fixups" | "pac" => match &f {
-            object::File::MachO32(m) => return mach(m, command, image.header.slice.offset),
-            object::File::MachO64(m) => return mach(m, command, image.header.slice.offset),
+            object::File::MachO32(m) => return mach(m, command),
+            object::File::MachO64(m) => return mach(m, command),
             _ => {}
         },
         "debug" => {

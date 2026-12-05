@@ -21,6 +21,7 @@ fn raw(bytes: &[u8], arch: &str) -> (TempDir, Image) {
     let image = Image::open(
         &path,
         &LoadOptions {
+            slice: None,
             arch: Some(arch.into()),
             raw: true,
             base: 0x1000,
@@ -478,6 +479,7 @@ fn snapshot_bytes_survive_rewrite_and_truncation() {
     let path = dir.path().join("changing.bin");
     fs::write(&path, [0x90, 0xc3]).unwrap();
     let load = LoadOptions {
+        slice: None,
         raw: true,
         arch: Some("x86-64".into()),
         base: 0x1000,
@@ -579,6 +581,7 @@ fn custom_backend_and_metadata_are_dispatched() {
     let mut e = Engine::with_components(
         &path,
         &LoadOptions {
+            slice: None,
             arch: Some("x86-64".into()),
             raw: true,
             base: 0,

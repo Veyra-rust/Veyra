@@ -40,5 +40,6 @@ mod debug_types;
 mod discovery;
 mod dwarf;
 mod headers;
+pub mod macho;
 mod runtime;
 pub mod types;

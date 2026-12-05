@@ -46,6 +46,18 @@ fn run() -> Result<()> {
     {
         return Err("usage: vra <command> <file> [options] (see vra help)".into());
     }
+    if cmd == "slices"
+        && !o.load.raw
+        && let Some(rows) =
+            veyra::image::universal_slices(positionals[0].as_ref(), &o.load, o.input_mode)?
+    {
+        return cli::print(
+            &mut std::io::stdout().lock(),
+            cmd,
+            serde_json::to_value(rows)?,
+            &o,
+        );
+    }
     let mut e = Engine::with_input_mode(
         positionals[0].as_ref(),
         &o.load,

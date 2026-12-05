@@ -1,4 +1,5 @@
 //! Bit-vector expressions and effect-aware, register/memory SSA.
+pub(crate) mod a64_auth;
 mod a64_memory;
 mod predication;
 mod vector;
@@ -558,6 +559,11 @@ fn stack_instruction(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
 fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
     let ops = &i.operands;
     if c.arch.starts_with("arm64")
+        && let Some(nodes) = a64_auth::lift(i, c)
+    {
+        return Some(nodes);
+    }
+    if c.arch.starts_with("arm64")
         && let Some(transfer) = a64_memory::Transfer::decode(m)
     {
         return transfer.lift(i, c);
@@ -630,7 +636,10 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
                 "jump",
                 None,
                 i.target.map_or_else(
-                    || Expr::unknown("unresolved target", c.bits),
+                    || {
+                        a64_auth::target(i, c.arch)
+                            .unwrap_or_else(|| Expr::unknown("unresolved target", c.bits))
+                    },
                     |a| Expr::c(a, c.bits),
                 ),
             )]);
@@ -650,6 +659,7 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
         || ops.iter().enumerate().any(|(n, o)| {
             o.modified
                 && !(n > 0
+                    && matches!(o.arg, Arg::Reg { .. })
                     && o.transform.is_some()
                     && matches!(
                         m,
@@ -1199,7 +1209,7 @@ impl Pass for Simplify {
                 ("when", [cond, yes, no]) => {
                     constant(cond).map(|v| if v == 0 { no.clone() } else { yes.clone() })
                 }
-                ("select", [cond, yes, no]) if !has_load(yes) && !has_load(no) => {
+                ("select", [cond, yes, no]) if !must_evaluate(yes) && !must_evaluate(no) => {
                     constant(cond).map(|v| if v == 0 { no.clone() } else { yes.clone() })
                 }
                 ("trunc", [x]) => {
@@ -1307,7 +1317,7 @@ impl Pass for DeadCode {
                 if let Some(d) = &n.dest {
                     defs.insert(d.clone(), n);
                 }
-                if !matches!(n.kind.as_str(), "assign" | "phi" | "nop") || has_load(&n.expr) {
+                if !matches!(n.kind.as_str(), "assign" | "phi" | "nop") || must_evaluate(&n.expr) {
                     needed.insert(n.id.clone());
                 }
             }
@@ -1340,10 +1350,10 @@ impl Pass for DeadCode {
         }
     }
 }
-pub(crate) fn has_load(e: &Expr) -> bool {
+pub(crate) fn must_evaluate(e: &Expr) -> bool {
     let mut yes = false;
     e.walk(&mut |x| {
-        if matches!(&x.term,Term::Apply(n,_) if matches!(n.as_str(),"load"|"load_aligned")) {
+        if matches!(&x.term,Term::Apply(n,_) if matches!(n.as_str(),"load"|"load_aligned") || n.starts_with("ptrauth_auth_")) {
             yes = true
         }
     });

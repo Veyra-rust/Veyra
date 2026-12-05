@@ -35,6 +35,7 @@ fn main() {
     }
     fs::write(&path, &data).unwrap();
     let opts = LoadOptions {
+        slice: None,
         arch: Some("x86-64".into()),
         base: 0x1000,
         raw: true,

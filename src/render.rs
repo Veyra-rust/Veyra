@@ -424,7 +424,7 @@ impl Renderer for CLike {
                 }
             })
         }
-        // Only inline into a consumer in the same block. Memory accesses retain their evaluation point.
+        // Only inline into a consumer in the same block. Loads and potentially faulting authentication retain their evaluation point.
         let mut inline = BTreeSet::new();
         for b in &p.blocks {
             let mut candidates = BTreeSet::new();
@@ -439,7 +439,7 @@ impl Renderer for CLike {
                 if let Some(d) = &n.dest
                     && n.kind == "assign"
                     && counts.get(d) == Some(&1)
-                    && !crate::ir::has_load(&n.expr)
+                    && !crate::ir::must_evaluate(&n.expr)
                 {
                     candidates.insert(d.as_str());
                 }
@@ -740,7 +740,13 @@ impl Renderer for CLike {
                     .iter()
                     .filter(|n| n.kind == "jump")
                     .collect::<Vec<_>>();
-                w.line(1, format!("{};", target(e)), &ctl);
+                if e.target_expression.is_some()
+                    && let [n] = ctl.as_slice()
+                {
+                    w.emit(1, n, "branch_indirect(", ");");
+                } else {
+                    w.line(1, format!("{};", target(e)), &ctl);
+                }
             }
         }
         w.line(0, "}".into(), &[]);

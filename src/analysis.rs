@@ -19,6 +19,8 @@ pub fn checkpoint() -> Result<()> {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Edge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_expression: Option<crate::ir::Expr>,
     pub kind: String,
     pub target: Option<u64>,
     pub local: bool,
@@ -336,6 +338,7 @@ pub fn traverse(
         b.edges = successors(last)
             .into_iter()
             .map(|(kind, target)| Edge {
+                target_expression: crate::ir::a64_auth::target(last, arch),
                 kind: if tail_candidate(last) {
                     "tail_call_candidate"
                 } else {
@@ -358,6 +361,7 @@ pub fn traverse(
         if let Some(table) = tables.remove(&last.address) {
             for target in table.targets.iter().copied().collect::<BTreeSet<_>>() {
                 b.edges.push(Edge {
+                    target_expression: None,
                     kind: "jump_table_candidate".into(),
                     target: Some(target),
                     local: modes.contains_key(&target),

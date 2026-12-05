@@ -50,7 +50,7 @@ Inspect     info  headers  sections  segments  slices  symbols  imports  exports
 Analyze     functions  disasm  ir  cfg  decompile  callgraph  xrefs  types  signature
 Navigate    --function NAME|ADDRESS, --at ADDRESS, --symbol NAME, map --file-offset N
 Range       disasm --start-address ADDRESS (inclusive), --stop-address ADDRESS (exclusive)
-Input       --arch arm64|arm64e|arm32|thumb|x86|x86-64, --raw, --base ADDRESS, --snapshot
+Input       --arch NAME, --slice INDEX (Mach-O), --raw, --base ADDRESS, --snapshot
 Analysis    --workers N, --max-instructions N, --linear, --source, --debug-file FILE, --unoptimized
 Output      --format text|json, --json, --filter TEXT, --limit N, --min-length N
 Project     --project FILE, --cache-stats (stderr)
@@ -195,7 +195,15 @@ pub fn parse(
             "--file-offset" => o.file_offset = Some(number(&value()?)?),
             "--raw" => o.load.raw = true,
             "--snapshot" => o.input_mode = crate::image::InputMode::Snapshot,
-            "--arch" => o.load.arch = Some(value()?),
+            "--arch" => {
+                let arch = value()?;
+                o.load.arch = Some(if arch == "x86_64" {
+                    "x86-64".into()
+                } else {
+                    arch
+                });
+            }
+            "--slice" => o.load.slice = Some(usize::try_from(number(&value()?)?)?),
             "--base" => o.load.base = number(&value()?)?,
             "--plugin" => o.plugins.push(value()?.into()),
             "--project" => o.db = Some(value()?.into()),
@@ -530,7 +538,22 @@ pub fn write_query(
 ) -> Result<()> {
     if !matches!(cmd, "symbols" | "sections" | "strings") || e.components.metadata.contains_key(cmd)
     {
-        let v = query(e, cmd, o, seek)?;
+        let v = query(e, cmd, o, seek).map_err(|err| -> crate::Error {
+            if e.image.header.slices.is_empty()
+                || err.to_string().starts_with("slice ")
+                || err.to_string().starts_with("usage:")
+            {
+                return err;
+            }
+            let slice = &e.image.header.slice;
+            format!(
+                "slice {} ({}) at file offset {:#x}: {err}",
+                slice.index.unwrap_or(0),
+                slice.arch,
+                slice.offset
+            )
+            .into()
+        })?;
         return print(w, cmd, v, o);
     }
     if matches!(cmd, "symbols" | "sections") {
@@ -701,7 +724,9 @@ pub fn print(w: &mut impl Write, cmd: &str, mut v: Value, o: &Options) -> Result
                     w,
                     "  {} -> {}",
                     cell("", &edge["kind"]),
-                    cell("address", &edge["target"])
+                    edge.get("target_expression")
+                        .map(ir_expr)
+                        .unwrap_or_else(|| cell("address", &edge["target"]))
                 )?;
             }
         }

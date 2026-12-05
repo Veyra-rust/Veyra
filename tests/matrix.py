@@ -12,6 +12,7 @@ import tempfile
 
 import a64_memory
 import a64_tables
+import macho_matrix
 import arm_matrix
 import partial_elf
 import pdb_matrix
@@ -61,6 +62,10 @@ def eval_expr(expr, state, memory):
         result = values[0]
     elif name == "add":
         result = sum(values)
+    elif name == "and":
+        result = values[0] & values[1]
+    elif name == "or":
+        result = values[0] | values[1]
     elif name == "sub":
         result = values[0] - values[1]
     else:
@@ -208,6 +213,7 @@ def main():
     vra = Path(args.vra).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        macho_matrix.verify(vra, args.cc, root)
         a64_memory.verify(vra, args.cc, root)
         vector_matrix.verify(vra, args.cc, root)
         # Inspect a licensed third-party object from the decoder installed for this build.

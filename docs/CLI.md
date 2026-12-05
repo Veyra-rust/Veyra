@@ -23,10 +23,11 @@ Use `vra COMMAND FILE [OPTIONS]` for a one-shot query. `vra open [FILE]` enters 
 
 Use `--function`, `--symbol` or `--at` to select a recorded name, user name or integer address. Decimal and hexadecimal integers with a `0x` prefix are accepted. The shell uses its current seek address when a command omits its target. One-shot analysis defaults to the entry point, then the first discovered start.
 
-A FAT image defaults to the first slice in file order. Select a slice explicitly with `--arch`. A raw image needs both `--raw` and `--arch`. The default raw load address is zero. For relocatable object files, Veyra assigns disjoint, aligned analysis addresses. The sections report both these synthetic addresses and the original section addresses. File offsets refer to the entire input, including its universal header.
+A FAT image defaults to the first slice in file order. Select a slice explicitly with `--arch NAME` or `--slice INDEX`. A raw image needs both `--raw` and `--arch`. The default raw load address is zero. For relocatable object files, Veyra assigns disjoint, aligned analysis addresses. The sections report both these synthetic addresses and the original section addresses. File offsets refer to the entire input, including its universal header.
 
 ```sh
 vra slices ./universal
+vra info ./universal --slice 1 --json
 vra disasm ./universal --arch x86-64 --function main
 vra disasm ./firmware.bin --raw --arch arm32 --base 0x8000 --linear --limit 12
 vra map ./program --file-offset 0x480
@@ -34,6 +35,8 @@ vra xrefs ./program --symbol main --json
 vra disasm ./program --function main --source
 vra disasm ./program --function main --debug-file ./program.dSYM/Contents/Resources/DWARF/program
 ```
+
+Mach-O commands report slice selection, load-command fields and export provenance. The worked examples include a universal object and an ARM64e dylib. [Mach-O inspection and regression examples](MACHO.md)
 
 The companion must carry a matching Mach-O UUID or ELF build ID. Source lookup uses linked virtual addresses. A missing line-table entry appears as null.
 

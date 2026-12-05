@@ -22,7 +22,7 @@ impl MetadataParser for Size {
 fn main() -> Result<()> {
     let mut extensions = Components { revision: "external-fixture".into(), ..Components::default() };
     extensions.metadata.insert("input_size".into(), Box::new(Size));
-    let load = LoadOptions { raw: true, arch: Some("x86-64".into()), base: 0 };
+    let load = LoadOptions { slice: None, raw: true, arch: Some("x86-64".into()), base: 0 };
     let mut engine = Engine::with_components("sample.bin".as_ref(), &load, None, extensions)?;
     assert_eq!(veyra::cli::query(&mut engine, "input_size", &Default::default(), None)?, json!(1));
     Ok(())

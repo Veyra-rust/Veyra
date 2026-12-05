@@ -264,6 +264,7 @@ mod tests {
             edges: targets
                 .iter()
                 .map(|&a| Edge {
+                    target_expression: None,
                     kind: "jump".into(),
                     target: Some(a),
                     local: true,

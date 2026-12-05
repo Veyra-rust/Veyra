@@ -1,25 +1,37 @@
 pub(crate) mod partial_elf;
+pub mod universal;
 use crate::{Result, bounded};
 use memmap2::{Mmap, MmapMut};
-use object::read::macho::{FatArch, MachHeader, MachOFatFile32, MachOFatFile64};
-use object::{Architecture, FileKind, Object, ObjectSection, ObjectSegment, ObjectSymbol};
+use object::{Architecture, Object, ObjectSection, ObjectSegment, ObjectSymbol};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path, sync::OnceLock};
 
 #[derive(Clone, Default, Debug)]
 pub struct LoadOptions {
+    pub slice: Option<usize>,
     pub arch: Option<String>,
     pub raw: bool,
     pub base: u64,
 }
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Default, Debug, Serialize, Deserialize, Clone)]
 pub struct Slice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_subtype: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<u32>,
+
     pub arch: String,
     pub offset: u64,
     pub size: u64,
 }
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Header {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macho_exports: Option<crate::macho::ExportData>,
     pub format: String,
     pub arch: String,
     pub kind: String,
@@ -49,6 +61,8 @@ pub struct Section {
 }
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Symbol {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::macho::NameSource>,
     pub name: String,
     pub address: Option<u64>,
     pub size: u64,
@@ -79,6 +93,7 @@ pub struct Layout {
     pub warnings: Vec<String>,
 }
 pub struct Image {
+    recovery: OnceLock<crate::macho::Recovery>,
     layout: Layout,
     code_sections: Vec<usize>,
     map: Mmap,
@@ -117,6 +132,17 @@ pub(crate) fn map_file(path: &Path, mode: InputMode) -> Result<Mmap> {
     // Mapped mode requires a stable input. Snapshot mode owns its backing bytes.
     Ok(unsafe { Mmap::map(&file)? })
 }
+pub fn universal_slices(
+    path: &Path,
+    o: &LoadOptions,
+    mode: InputMode,
+) -> Result<Option<Vec<Slice>>> {
+    let rows = universal::directory(&map_file(path, mode)?)?;
+    if let Some(rows) = &rows {
+        universal::select(rows, o)?;
+    }
+    Ok(rows)
+}
 fn hex_digest(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(bytes.len() * 2);
@@ -139,9 +165,8 @@ pub trait Loader {
     fn load(&self, map: Mmap, options: &LoadOptions) -> Result<Image>;
 }
 pub struct FileLoader;
-fn arch(a: Architecture, arm64e: bool) -> String {
+fn arch(a: Architecture) -> String {
     match a {
-        Architecture::Aarch64 if arm64e => "arm64e",
         Architecture::Aarch64 => "arm64",
         Architecture::X86_64 => "x86-64",
         Architecture::I386 => "x86",
@@ -149,22 +174,6 @@ fn arch(a: Architecture, arm64e: bool) -> String {
         _ => "unknown",
     }
     .into()
-}
-fn slices<A: FatArch>(arches: &[A]) -> Vec<Slice> {
-    arches
-        .iter()
-        .map(|a| {
-            let (offset, size) = a.file_range();
-            Slice {
-                arch: arch(
-                    a.architecture(),
-                    a.cpusubtype().id() == object::macho::CPU_SUBTYPE_ARM64E,
-                ),
-                offset,
-                size,
-            }
-        })
-        .collect()
 }
 fn range(bytes: &[u8], offset: u64, size: u64) -> Result<&[u8]> {
     let end = offset.checked_add(size).ok_or("file range overflow")?;
@@ -179,20 +188,79 @@ impl Loader for FileLoader {
 }
 impl Image {
     pub(crate) fn parse(map: Mmap, o: &LoadOptions) -> Result<Self> {
+        if !o.raw
+            && let Some(rows) = universal::directory(&map)?
+        {
+            let selected = universal::select(&rows, o)?.clone();
+            let context = format!(
+                "slice {} ({}) at file offset {:#x}",
+                selected.index.unwrap(),
+                selected.arch,
+                selected.offset
+            );
+            let payload = range(&map, selected.offset, selected.size)
+                .map_err(|e| format!("{context}: {e}"))?;
+            let (cpu, sub) = universal::thin_cpu(payload)
+                .ok_or_else(|| format!("{context}: invalid Mach-O header"))?;
+            if Some(cpu) != selected.cpu_type
+                || Some(sub & 0xffffff) != selected.cpu_subtype.map(|v| v & 0xffffff)
+            {
+                return Err(format!(
+                    "{context}: Mach-O CPU type/subtype disagrees with the FAT directory"
+                )
+                .into());
+            }
+            let stride = if matches!(
+                map.get(..4),
+                Some([0xca, 0xfe, 0xba, 0xbf] | [0xbf, 0xba, 0xfe, 0xca])
+            ) {
+                32
+            } else {
+                20
+            };
+            if selected.offset < (8 + rows.len() * stride) as u64
+                || !1u64
+                    .checked_shl(selected.align.unwrap())
+                    .is_some_and(|a| selected.offset.is_multiple_of(a))
+            {
+                return Err(
+                    format!("{context}: invalid FAT payload placement or alignment").into(),
+                );
+            }
+            return Self::parse_selected(map, o, selected, rows)
+                .map_err(|e| format!("{context}: {e}").into());
+        }
+        let mut selected = Slice {
+            size: map.len() as u64,
+            ..Default::default()
+        };
+        if !o.raw
+            && let Some(thin) = universal::thin(&map)
+        {
+            selected = thin;
+            universal::select(std::slice::from_ref(&selected), o)?;
+        } else if o.slice.is_some() {
+            return Err("--slice requires Mach-O input".into());
+        }
+        Self::parse_selected(map, o, selected, vec![])
+    }
+    fn parse_selected(
+        map: Mmap,
+        o: &LoadOptions,
+        selected: Slice,
+        slices: Vec<Slice>,
+    ) -> Result<Self> {
         let mut header = Header {
             format: "Raw".into(),
+            macho_exports: None,
             segment_recovery: false,
             kind: "Raw".into(),
             arch: o.arch.clone().unwrap_or_default(),
             bits: 64,
             big_endian: false,
             entry: None,
-            slice: Slice {
-                arch: String::new(),
-                offset: 0,
-                size: map.len() as u64,
-            },
-            slices: vec![],
+            slice: selected,
+            slices,
             flags: String::new(),
             debug: false,
         };
@@ -203,6 +271,7 @@ impl Image {
         let mut starts = BTreeMap::new();
         let mut relocs: BTreeMap<u64, Vec<Relocation>> = BTreeMap::new();
         let mut warnings = vec![];
+        let recovery = OnceLock::new();
         if o.raw {
             header.bits = match header.arch.as_str() {
                 "x86" | "arm32" | "thumb" => 32,
@@ -232,30 +301,23 @@ impl Image {
                 synthetic: false,
             });
         } else {
-            header.slices = match FileKind::parse(&*map)? {
-                FileKind::MachOFat32 => slices(MachOFatFile32::parse(&*map)?.arches()),
-                FileKind::MachOFat64 => slices(MachOFatFile64::parse(&*map)?.arches()),
-                _ => vec![],
-            };
-            if !header.slices.is_empty() {
-                header.slice = header
-                    .slices
-                    .iter()
-                    .find(|s| o.arch.as_ref().is_none_or(|a| *a == s.arch))
-                    .ok_or("requested architecture absent from FAT file")?
-                    .clone();
-            }
             let data = range(&map, header.slice.offset, header.slice.size)?;
-            let f = match object::File::parse(data) {
+            let f = match crate::macho::parse_object(data, &header.slice, &recovery) {
                 Ok(f) => f,
                 Err(error) if header.slices.is_empty() && data.starts_with(b"\x7fELF") => {
                     let layout = partial_elf::recover(data, o, error)?;
                     return Self::from_layout(layout, map);
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             };
-            let arm64e = matches!(&f,object::File::MachO64(m) if m.macho_header().cpusubtype(m.endian()).id()==object::macho::CPU_SUBTYPE_ARM64E);
-            header.arch = arch(f.architecture(), arm64e);
+            if let Some(r) = recovery.get() {
+                warnings.extend_from_slice(&r.warnings);
+            }
+            header.arch = if header.slice.cpu_type.is_some() {
+                header.slice.arch.clone()
+            } else {
+                arch(f.architecture())
+            };
             if let Some(a) = &o.arch {
                 if a != &header.arch && !(a == "thumb" && header.arch == "arm32") {
                     return Err(format!("requested {a}, image is {}", header.arch).into());
@@ -298,7 +360,12 @@ impl Image {
                 let (offset, size) = match s.file_range() {
                     Some((off, n)) => {
                         if range(data, off, n).is_err() {
-                            warnings.push(format!("section {} has truncated data", s.index().0))
+                            warnings.push(format!(
+                                "section {} has truncated data at file offset {:#x} in slice {}",
+                                s.index().0,
+                                header.slice.offset.saturating_add(off),
+                                header.slice.index.unwrap_or(0)
+                            ))
                         }
                         (
                             off.checked_add(header.slice.offset),
@@ -360,9 +427,17 @@ impl Image {
                     .address
                     .checked_add(a.checked_sub(section.original_address)?)
             };
+            let mut bad_names = 0usize;
             for s in f.symbols().chain(f.dynamic_symbols()) {
                 bounded(symbols.len())?;
-                let name = String::from_utf8_lossy(s.name_bytes()?).into_owned();
+                let name = match s.name_bytes() {
+                    Ok(name) => String::from_utf8_lossy(name).into_owned(),
+                    Err(_) if header.slice.cpu_type.is_some() => {
+                        bad_names += 1;
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 if name.is_empty() {
                     continue;
                 }
@@ -399,6 +474,10 @@ impl Image {
                     }
                 }
                 symbols.push(Symbol {
+                    source: header
+                        .slice
+                        .cpu_type
+                        .map(|_| crate::macho::NameSource::LcSymtab),
                     name,
                     address,
                     size: s.size(),
@@ -408,9 +487,47 @@ impl Image {
                     thumb,
                 });
             }
-            if !synthetic
-                && let Err(e) = crate::discovery::linked(&f, &sections, &mut starts, &mut symbols)
+            header.entry = if synthetic {
+                None
+            } else {
+                Some(f.entry()).filter(|&a| a != 0)
+            };
+            match &f {
+                object::File::MachO32(m) => {
+                    crate::macho::collect(m, &mut header, &mut starts, &mut warnings, bad_names)?
+                }
+                object::File::MachO64(m) => {
+                    crate::macho::collect(m, &mut header, &mut starts, &mut warnings, bad_names)?
+                }
+                _ => {}
+            }
+            use crate::macho::ExportStatus;
+            if (!synthetic
+                || header
+                    .macho_exports
+                    .as_ref()
+                    .is_some_and(|s| s.status == ExportStatus::Present))
+                && header.macho_exports.as_ref().is_none_or(|s| {
+                    matches!(s.status, ExportStatus::Absent | ExportStatus::Present)
+                })
+                && let Err(err) = crate::discovery::exports(
+                    &f,
+                    &sections,
+                    &mut starts,
+                    &mut symbols,
+                    header.macho_exports.as_ref().map(|s| s.source()),
+                )
             {
+                if err.downcast_ref::<object::Error>().is_none() {
+                    return Err(err);
+                }
+                warnings.push(if let Some(summary) = &mut header.macho_exports {
+                    summary.failed(&header.slice, &err)
+                } else {
+                    format!("optional export metadata: {err}")
+                });
+            }
+            if !synthetic && let Err(e) = crate::discovery::linked(&f, &sections, &mut starts) {
                 warnings.push(format!("optional function metadata: {e}"));
             }
             symbols.sort_by(|a, b| (a.address, &a.name).cmp(&(b.address, &b.name)));
@@ -422,11 +539,18 @@ impl Image {
                     let address = base.checked_add(off).ok_or("relocation overflow")?;
                     let (target, target_address) = match r.target() {
                         object::RelocationTarget::Symbol(i) => {
-                            let sym = f.symbol_by_index(i)?;
-                            (
-                                String::from_utf8_lossy(sym.name_bytes()?).into_owned(),
-                                location(&sym),
-                            )
+                            match f.symbol_by_index(i).and_then(|sym| {
+                                Ok((
+                                    String::from_utf8_lossy(sym.name_bytes()?).into_owned(),
+                                    location(&sym),
+                                ))
+                            }) {
+                                Ok(target) => target,
+                                Err(_) if header.slice.cpu_type.is_some() => {
+                                    (format!("unresolved symbol index {}", i.0), None)
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
                         }
                         object::RelocationTarget::Section(i) => {
                             let t = &sections
@@ -446,11 +570,6 @@ impl Image {
                     });
                 }
             }
-            header.entry = if synthetic {
-                None
-            } else {
-                Some(f.entry()).filter(|&a| a != 0)
-            };
             if f.architecture() == Architecture::Arm
                 && let Some(entry) = header.entry
             {
@@ -463,38 +582,6 @@ impl Image {
                     markers.put(section.index, a, crate::arm::Mode::Thumb, false);
                 }
                 header.entry = Some(a);
-            }
-            macro_rules! mach {
-                ($m:expr) => {{
-                    let m = $m;
-                    let mut cmds = m.macho_load_commands()?;
-                    let e = m.endian();
-                    let text = m
-                        .segments()
-                        .find(|s| s.name().ok().flatten() == Some("__TEXT"))
-                        .map(|s| s.address());
-                    while let Some(c) = cmds.next()? {
-                        if let Some(main) = c.entry_point()? {
-                            header.entry = text.and_then(|a| a.checked_add(main.entryoff.get(e)));
-                        }
-                        if c.cmd() == object::macho::LC_FUNCTION_STARTS {
-                            if let Some(base) = text {
-                                let d = c.data::<object::macho::LinkeditDataCommand<_>>()?;
-                                for a in d.function_starts(e, m.data(), base)? {
-                                    bounded(starts.len())?;
-                                    starts
-                                        .entry(a?)
-                                        .or_insert_with(|| "LC_FUNCTION_STARTS".into());
-                                }
-                            }
-                        }
-                    }
-                }};
-            }
-            match &f {
-                object::File::MachO32(m) => mach!(m),
-                object::File::MachO64(m) => mach!(m),
-                _ => {}
             }
         }
         if let Some(a) = header.entry {
@@ -519,6 +606,7 @@ impl Image {
             },
             map,
         )?;
+        image.recovery = recovery;
         let valid = image
             .starts
             .keys()
@@ -541,11 +629,16 @@ impl Image {
                 .checked_add(s.size)
                 .ok_or("section address overflow")?;
             if s.file_size > 0 {
-                range(
-                    &map,
-                    s.file_offset.ok_or("missing file offset")?,
-                    s.file_size,
-                )?;
+                let relative = s
+                    .file_offset
+                    .and_then(|a| a.checked_sub(layout.header.slice.offset))
+                    .ok_or("invalid section file offset")?;
+                if relative
+                    .checked_add(s.file_size)
+                    .is_none_or(|end| end > layout.header.slice.size)
+                {
+                    return Err("section exceeds selected slice".into());
+                }
             }
             if s.executable && s.file_size.min(s.size) > 0 {
                 code_sections.push(i)
@@ -578,6 +671,7 @@ impl Image {
             code_sections,
             map,
             digest: OnceLock::new(),
+            recovery: OnceLock::new(),
         })
     }
     pub fn open(path: &Path, o: &LoadOptions) -> Result<Self> {
@@ -599,7 +693,7 @@ impl Image {
     }
     pub fn object(&self) -> Result<object::File<'_>> {
         self.require_sections()?;
-        Ok(object::File::parse(self.data())?)
+        crate::macho::parse_object(self.data(), &self.header.slice, &self.recovery)
     }
     pub fn bytes(&self, s: &Section) -> &[u8] {
         s.file_offset
