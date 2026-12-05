@@ -656,3 +656,38 @@ fn x86_setcc_compares_at_operand_width() {
         assert_eq!(ret["expr"]["args"], expected);
     }
 }
+
+#[test]
+fn irreducible_function_preserves_both_cycle_entries() {
+    // The first test can enter either side of the two-counter loop.
+    let (dir, _) = raw(
+        &[
+            0x85, 0xff, 0x74, 6, 0xff, 0xcf, 0x85, 0xff, 0x74, 4, 0xff, 0xce, 0x75, 0xf6, 0xc3,
+        ],
+        "x86-64",
+    );
+    let path = dir.path().join("sample.bin");
+    let cfg = cli(&path, "cfg", &[]);
+    assert_eq!(
+        cfg["graph"]["irreducible_regions"],
+        json!([{
+            "members":[0x1004,0x100a], "entries":[0x1004,0x100a]
+        }])
+    );
+    let output = cli(&path, "decompile", &[]);
+    let lines: Vec<_> = output["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line["text"].as_str().unwrap().trim())
+        .collect();
+    for label in ["L_1004:", "L_100a:"] {
+        assert!(lines.contains(&label));
+    }
+    assert!(
+        output["diagnostics"][0]
+            .as_str()
+            .unwrap()
+            .contains("irreducible")
+    );
+}

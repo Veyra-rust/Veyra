@@ -533,6 +533,12 @@ impl Renderer for CLike {
         for e in p.blocks.iter().flat_map(|b| &b.edges).filter(|e| e.local) {
             *pred.entry(e.target.unwrap()).or_default() += 1
         }
+        let irreducible = f
+            .graph
+            .irreducible_regions
+            .iter()
+            .flat_map(|region| region.members.iter().copied())
+            .collect::<BTreeSet<_>>();
         let mut consumed = BTreeSet::new();
         for (i, b) in p.blocks.iter().enumerate() {
             if consumed.contains(&i) {
@@ -543,7 +549,11 @@ impl Renderer for CLike {
                 w.line(0, format!("L_{:x}:", b.address), &[])
             }
             let chain = cases(p, i, &counts, &idx, &pred);
-            if let Some(first) = chain.first() {
+            if let Some(first) = chain.first()
+                && chain
+                    .iter()
+                    .all(|case| !irreducible.contains(&p.blocks[case.block].address))
+            {
                 let mut trace = vec![];
                 let selector = w.expr(first.selector, &mut trace);
                 w.line(1, format!("switch ({selector}) {{"), &[first.test]);
@@ -591,6 +601,7 @@ impl Renderer for CLike {
             }
             if let Some(n) = control
                 && edges.len() == 2
+                && !irreducible.contains(&b.address)
             {
                 if let Some(back) = edges
                     .iter()
@@ -616,6 +627,7 @@ impl Renderer for CLike {
                     let j = *idx.get(&e.target?)?;
                     let body = &p.blocks[j];
                     (j > i
+                        && !irreducible.contains(&body.address)
                         && pred.get(&body.address) == Some(&1)
                         && body.edges.len() == 1
                         && body.edges[0].target == Some(b.address))
@@ -663,6 +675,9 @@ impl Renderer for CLike {
                             .is_some_and(|n| matches!(n.kind.as_str(), "return" | "stop"))
                     };
                     if l != r
+                        && !irreducible.contains(&b.address)
+                        && !irreducible.contains(&lb.address)
+                        && !irreducible.contains(&rb.address)
                         && *l > i
                         && *r > i
                         && pred.get(&lb.address) == Some(&1)
@@ -714,11 +729,18 @@ impl Renderer for CLike {
                 ir_to_lines.entry(id.clone()).or_default().push(i + 1)
             }
         }
+        let mut diagnostics = f.diagnostics.clone();
+        if !irreducible.is_empty() {
+            diagnostics.push(format!(
+                "irreducible control flow in {} blocks; entry labels preserved",
+                irreducible.len()
+            ));
+        }
         Pseudocode {
             lines: w.lines,
             assembly_to_lines,
             ir_to_lines,
-            diagnostics: f.diagnostics.clone(),
+            diagnostics,
         }
     }
 }

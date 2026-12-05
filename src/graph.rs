@@ -9,12 +9,19 @@ pub struct Properties {
     pub dominators: BTreeMap<u64, Option<u64>>,
     pub post_dominators: BTreeMap<u64, Option<u64>>,
     pub loops: Vec<NaturalLoop>,
+    pub irreducible_regions: Vec<IrreducibleRegion>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NaturalLoop {
     pub header: u64,
     pub latch: u64,
     pub members: Vec<u64>,
+}
+/// Strongly connected blocks that still form a cycle after removing natural back edges.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IrreducibleRegion {
+    pub members: Vec<u64>,
+    pub entries: Vec<u64>,
 }
 fn reverse(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut preds = vec![vec![]; edges.len()];
@@ -25,8 +32,7 @@ fn reverse(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     }
     preds
 }
-/// Cooper-Harvey-Kennedy immediate dominators using iterative DFS and reverse postorder.
-fn idoms(edges: &[Vec<usize>], preds: &[Vec<usize>], entry: usize) -> Result<Vec<Option<usize>>> {
+fn postorder(edges: &[Vec<usize>], entry: usize) -> Vec<usize> {
     let mut order = vec![];
     let mut seen = vec![false; edges.len()];
     let mut stack = vec![(entry, false)];
@@ -39,6 +45,12 @@ fn idoms(edges: &[Vec<usize>], preds: &[Vec<usize>], entry: usize) -> Result<Vec
             stack.extend(edges[n].iter().rev().map(|s| (*s, false)))
         }
     }
+    order
+}
+
+/// Cooper-Harvey-Kennedy immediate dominators using iterative DFS and reverse postorder.
+fn idoms(edges: &[Vec<usize>], preds: &[Vec<usize>], entry: usize) -> Result<Vec<Option<usize>>> {
+    let mut order = postorder(edges, entry);
     order.reverse();
     let mut rank = vec![0; edges.len()];
     for (i, &n) in order.iter().enumerate() {
@@ -73,6 +85,75 @@ fn idoms(edges: &[Vec<usize>], preds: &[Vec<usize>], entry: usize) -> Result<Vec
     }
     Ok(dom)
 }
+/// Removing edges to dominating ancestors leaves a DAG in a reducible flow graph.
+/// Find the remaining cyclic cores using two iterative DFS passes. Only report
+/// reachable local blocks. The synthetic exit has no successors.
+fn irreducible_regions(
+    blocks: &[Block],
+    edges: &[Vec<usize>],
+    preds: &[Vec<usize>],
+    intervals: &[(usize, usize)],
+) -> Result<Vec<IrreducibleRegion>> {
+    let mut forward = vec![Vec::new(); blocks.len()];
+    for (src, targets) in edges.iter().take(blocks.len()).enumerate() {
+        for &dst in targets {
+            if dst < blocks.len() && !dominates(intervals, dst, src) {
+                forward[src].push(dst);
+            }
+        }
+    }
+    // Removing a back edge preserves reachability via the DFS tree.
+    let order = postorder(&forward, 0);
+    let backward = reverse(&forward);
+    let mut assigned = vec![usize::MAX; blocks.len()];
+    let mut regions = Vec::new();
+    for &root in order.iter().rev() {
+        if assigned[root] != usize::MAX {
+            continue;
+        }
+        checkpoint()?;
+        assigned[root] = root;
+        let mut members = vec![root];
+        let mut pos = 0;
+        while pos < members.len() {
+            let node = members[pos];
+            pos += 1;
+            for &src in &backward[node] {
+                if assigned[src] == usize::MAX && intervals[src].0 != 0 {
+                    assigned[src] = root;
+                    members.push(src);
+                }
+            }
+        }
+        if members.len() > 1 {
+            members.sort_unstable_by_key(|&n| blocks[n].address);
+            let entries = members
+                .iter()
+                .copied()
+                .filter(|&n| {
+                    n == 0
+                        || preds[n]
+                            .iter()
+                            .any(|&src| intervals[src].0 != 0 && assigned[src] != root)
+                })
+                .map(|n| blocks[n].address)
+                .collect();
+            regions.push(IrreducibleRegion {
+                entries,
+                members: members.into_iter().map(|n| blocks[n].address).collect(),
+            });
+        }
+    }
+    regions.sort_unstable_by_key(|r| r.members[0]);
+    Ok(regions)
+}
+
+fn dominates(intervals: &[(usize, usize)], ancestor: usize, node: usize) -> bool {
+    intervals[ancestor].0 != 0
+        && intervals[ancestor].0 <= intervals[node].0
+        && intervals[node].1 <= intervals[ancestor].1
+}
+
 pub fn properties(blocks: &[Block]) -> Result<Properties> {
     if blocks.is_empty() {
         return Ok(Properties::default());
@@ -125,6 +206,16 @@ pub fn properties(blocks: &[Block]) -> Result<Properties> {
             stack.extend(children[n].iter().map(|c| (*c, false)));
         }
     }
+    // An acyclic graph has no regions. Avoid allocating two more adjacency lists
+    // for straight-line functions, including the common single-block leaf.
+    if blocks.len() > 1
+        && edges[..exit]
+            .iter()
+            .enumerate()
+            .any(|(i, tos)| tos.iter().any(|&j| j < i && !dominates(&intervals, j, i)))
+    {
+        out.irreducible_regions = irreducible_regions(blocks, &edges, &preds, &intervals)?;
+    }
     let mut loop_work = 0usize;
     for (i, b) in blocks.iter().enumerate() {
         let addr = |p: Option<usize>| {
@@ -137,7 +228,7 @@ pub fn properties(blocks: &[Block]) -> Result<Properties> {
             if h == exit {
                 continue;
             }
-            if intervals[h].0 > intervals[i].0 || intervals[i].1 > intervals[h].1 {
+            if !dominates(&intervals, h, i) {
                 continue;
             }
             let mut members = BTreeSet::from([h]);
@@ -179,6 +270,28 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+    #[test]
+    fn separates_irreducible_cycles_from_natural_back_edges() {
+        let g = properties(&[
+            block(0, &[1, 2]),
+            block(1, &[2]),
+            block(2, &[1, 0, 3]),
+            block(3, &[]),
+        ])
+        .unwrap();
+        assert_eq!(g.irreducible_regions.len(), 1);
+        assert_eq!(g.irreducible_regions[0].members, [1, 2]);
+        assert_eq!(g.irreducible_regions[0].entries, [1, 2]);
+        assert_eq!(g.loops[0].header, 0);
+        let reducible = properties(&[
+            block(0, &[1]),
+            block(1, &[2, 3]),
+            block(2, &[1, 0]),
+            block(3, &[]),
+        ])
+        .unwrap();
+        assert!(reducible.irreducible_regions.is_empty());
     }
     #[test]
     fn divergent_paths_share_a_virtual_exit() {

@@ -26,6 +26,8 @@ Seeds include entry points, text symbols, Mach-O function starts, linked DWARF f
 
 The walker queues branch destinations and records leaders before grouping instructions. This splits blocks at backward targets discovered after their first decode. A target inside another instruction, an undecodable byte and a traversal limit produce diagnostics. An indirect branch can retain an unknown target. The graph layer uses compact integer indices, iterative DFS and immediate-dominator intersection in reverse postorder. The reverse graph has a synthetic exit. Natural loops are recovered from edges whose destination dominates their source. Post-dominance is relative to modeled exits.
 
+The graph query also reports irreducible cycle cores and their incoming entry blocks. The analyzer removes edges to dominating ancestors, then finds strongly connected components in the remaining reachable graph. This detects a multi-entry cycle even inside a natural loop. The renderer retains labels and explicit transfers at these blocks. Unknown indirect destinations and unavailable exception edges limit the graph on which this result is computed.
+
 ## Lifting, SSA and rendering
 
 Each lifted operation carries an instruction address and a stable per-instruction ID. Bit-vector widths represent scalar machine values. Zero-width state represents flags or memory tokens. Memory reads consume an address and a memory version. Stores produce a new memory version. Subregister reads truncate explicitly. Supported architectural zero-extension writes define the corresponding full register.
