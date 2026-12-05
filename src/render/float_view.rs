@@ -22,9 +22,24 @@ fn projected_lane<'a>(
             continue;
         }
         let Term::Value(id) = &value.term else { break };
-        let Some(&n) = defs.get(id.as_str()).filter(|n| n.kind == "assign") else {
+        let Some(&n) = defs.get(id.as_str()) else {
             break;
         };
+        // Before copy propagation a join can give a new SSA name to a lane
+        // preserved on every incoming edge. Keep the reaching copy in its trace.
+        if n.kind == "phi"
+            && let Term::Apply(op, arms) = &n.expr.term
+            && op == "phi"
+            && let Some(first) = arms.first()
+            && arms.iter().all(|a| a == first)
+        {
+            trace.push(n);
+            value = first;
+            continue;
+        }
+        if n.kind != "assign" {
+            break;
+        }
         if let Some(low) = low_input(&n.expr, bits) {
             if matches!(&low.term, Term::Apply(op,_) if op=="load") {
                 let saved = frame::stored_value(low, defs, offsets).or_else(|| {
