@@ -408,9 +408,7 @@ impl Index {
             })
         });
         let (children, variadic) = self.formals(&chain);
-        if variadic {
-            return None;
-        }
+
         let mut formals = Vec::new();
         let mut parameters = Vec::new();
         let (mut gpr, mut simd, mut next) = (0usize, 0usize, 0usize);
@@ -582,6 +580,12 @@ impl Index {
             });
         }
         Some(crate::calls::Prototype {
+            variadic,
+            unnamed_stack_start: if variadic {
+                stack_cursor.and_then(|off| Some(off.checked_add(7)? & !7))
+            } else {
+                None
+            },
             object_parameters,
             stack_parameters,
             result_storage,
@@ -594,7 +598,7 @@ impl Index {
             target: pc,
             provenance: "DWARF subprogram entry".into(),
             complete: complete && !unmapped_return,
-            register_arguments_only: all_registers,
+            register_arguments_only: all_registers && !variadic,
             observed_caller_stack: false,
             parameters,
             return_type,

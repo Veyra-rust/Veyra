@@ -193,7 +193,7 @@ vra ir delta.dylib --function invoke_delta --debug-file "$dwarf" --json |
 
 `stack_calls` reports each outgoing call separately. `stack_callers` provides the reverse link for verified direct callers. The call's `stack_argument` operand samples its incoming memory SSA at its own SP plus the member's offset. Each incoming read records its physical width, IR ID and instruction address. A scalar floating-point use records its operand index, byte offset, width and the copies or spills along the way. Indices zero and one are the left and right arithmetic operands. With no declaration, source names and grouping remain unknown.
 
-For a partial overwrite, `byte_pieces` identifies the writers of the affected and surviving bytes. A writer can have a known address and an uncertain value, such as a byte loaded from an external pointer. Veyra uses `value_uncertain` to distinguish those facts. Unknown aliases, unresolved calls and unsupported layouts can prevent a unique attribution. The current named mappings cover ordinary fixed-arity scalars, homogeneous float/double aggregates, and small naturally laid-out scalar structures passed directly after GPR exhaustion. Variadic calls remain unsupported. [Fixtures and numerical checks](../tests/stack_hfa_matrix.py)
+For a partial overwrite, `byte_pieces` identifies the writers of the affected and surviving bytes. A writer can have a known address and an uncertain value, such as a byte loaded from an external pointer. Veyra uses `value_uncertain` to distinguish those facts. Unknown aliases, unresolved calls and unsupported layouts can prevent a unique attribution. The current named mappings cover ordinary fixed-arity scalars, homogeneous float/double aggregates, and small naturally laid-out scalar structures passed directly after GPR exhaustion. [Fixtures and numerical checks](../tests/stack_hfa_matrix.py)
 
 ## Indirect by-value arguments on ARM64 Mach-O
 
@@ -227,3 +227,39 @@ vra ir "$out/words.dylib" --function use_value --json |
 `address_sites` identifies instructions that compute or move the carrier, including a proven store to an outgoing pointer slot. `copies` uses offsets relative to the supplied address. Each span links a source address and load to a destination store. Each bound callee access gives its instruction address, width and signed byte offset. Its `caller_address` expresses the same bytes relative to a caller SSA value or entry SP. `object_callers` provides the reverse link from a callee to verified direct calls. In calls with an indirect return, `result_object` records the independent destination.
 
 Copy recovery inspects at most 256 bytes per argument, from the memory state at that call. It attributes ranges only when a unique reaching store preserves bits from an identifiable load. A one-byte overwrite removes that byte from the recovered copy. A store through a possibly aliasing address can leave the entire copy unresolved. For an untyped input, the inspected extent is bounded by the furthest observed nonnegative access. The current implementation tracks copies into caller-frame storage. Heap destinations, library copy routines and complex pointer arithmetic can leave source bytes unattributed. [Compiler and execution matrix](../tests/byval_matrix.py)
+
+## Scalar variadic calls on ARM64 Mach-O
+
+A matching dSYM gives `double weighted(int base, ...)` even if Veyra can recover only the fixed argument. The named `base` arrives in `w0` and the result leaves in `d0`. Apple assigns unnamed scalar arguments to eight-byte stack slots after the named arguments. The caller applies C default argument promotions. The callee can advance a pointer through those slots using post-indexed loads, or spill and reload the pointer. [Apple ARM64 calling conventions](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms#Update-code-that-passes-arguments-to-variadic-functions)
+
+The fixture computes `(base + left - right) * scale`. Its caller starts with a short, a float and a signed char. The callee reads the following values.
+
+| Offset at the call | Callee load | Use |
+| ---: | --- | --- |
+| 0 | 32 bits | Add the promoted left operand to the base |
+| 8 | 64 bits | Multiply by the scale after conversion from float to double |
+| 16 | 32 bits | Subtract the promoted right operand |
+
+For `relay(10, -3, 1.5f, 2)`, the integer expression yields 5 and the double result is 7.5. For `relay(4, 6, 0.5f, -2)`, the intermediate value is 12 and the result is 6.0. The second caller, `relay_extra`, also prepares a value at byte offset 24. Its neighboring volatile local is read again by the caller. [Callee](../tests/fixtures/weighted.c) · [Callers](../tests/fixtures/weighted_caller.c)
+
+Run the following commands from the repository root on macOS to trace the scale.
+
+```sh
+out=$(mktemp -d)
+clang -arch arm64 -O2 -g -c tests/fixtures/weighted.c -o "$out/callee.o"
+clang -arch arm64 -O2 -g -c tests/fixtures/weighted_caller.c -o "$out/caller.o"
+clang -arch arm64 -dynamiclib "$out/caller.o" "$out/callee.o" -o "$out/weighted.dylib"
+dsymutil "$out/weighted.dylib"
+dwarf="$out/weighted.dylib.dSYM/Contents/Resources/DWARF/weighted.dylib"
+vra decompile "$out/weighted.dylib" --debug-file "$dwarf" --function weighted
+vra ir "$out/weighted.dylib" --debug-file "$dwarf" --function relay --json |
+  jq '.stack_calls[] | .instruction as $call | .members[] | select(.offset == 8) |
+      {call: $call, slot_bytes: .unnamed_slot_bytes, read_bits: .bits,
+       value_flow, stores: .reaching.definitions, reads}'
+```
+
+`value_flow` identifies the source register and conversion instructions. A matched caller declaration can also identify the source parameter and its promoted type. An unoptimized build may sign-extend a byte or halfword to 32 bits inside the caller. Optimized code may already receive that extended value at function entry and sign-extend the word again for a 64-bit store. `reads[].bits` is the actual load width. Each read names its block, recognized guarding edges and uses, including the instruction and operand of the multiplication. A guarded read describes a possible execution path. [Execution and instruction checks](../tests/variadic_matrix.py)
+
+Each transfer reports the memory state at its own call instruction. Its `source_arity` is null for a variadic or inferred interface. Trailing slots with unconfirmed supply appear in a pseudocode comment. `supply` distinguishes a recovered store, a partial or path-dependent definition, overlap with caller-read storage, and unconfirmed supply. Extra contiguous writes with no observed callee read appear in `unconsumed_candidates`. Such a write can also initialize an unread local, so it cannot prove source arity. Without a declaration, the physical stores, loads and conversions remain available and source types and the ellipsis remain unknown.
+
+The named variadic mapping covers aligned 32- and 64-bit scalar reads on verified direct calls. Register and stack alignment for the fixed prefix must be known. For extra candidate writes, Veyra checks up to 32 consecutive eight-byte slots and stops at a gap, an ambiguous writer, caller-read storage or the caller's frame boundary. Other variadic ABIs, aggregate classification for unnamed arguments, dynamic cursors and opaque callees can leave arguments unresolved.

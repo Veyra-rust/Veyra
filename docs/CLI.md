@@ -59,6 +59,8 @@ For an ARM64 Mach-O result returned through `x8`, inspect `result_storage` in `s
 
 For an ARM64 Mach-O object argument, use `signature --json` on the callee to inspect its declaration, pointer carrier and observed accesses. In the caller, `ir --json` and `decompile --json` expose `object_calls`. Each binding identifies the argument address, recovered source loads and copy stores, and the callee's access offsets translated into the caller's address space. [By-value and explicit-pointer example](CALLS.md#indirect-by-value-arguments-on-arm64-mach-o)
 
+For a direct scalar variadic call, the callee's `signature --json` shows the fixed declaration, `variadic` marker and incoming stack reads. In the caller's `ir --json` or `decompile --json`, inspect `stack_calls[].members` for each matched store and read, and `unconsumed_candidates` for additional outgoing writes. `complete` on a variadic prototype describes its fixed ABI mapping. The number of unnamed source arguments remains specific to the invocation. [Weighted call and JSON example](CALLS.md#scalar-variadic-calls-on-arm64-mach-o)
+
 ### Disassemble an address range
 
 `vra FILE --start-address START --stop-address STOP` decodes consecutive instructions in the half-open virtual address range `[START, STOP)`. The file and flags may appear in either order. The explicit form is `vra disasm FILE --start-address START --stop-address STOP`. Both accept `--json`, decimal or hexadecimal addresses, and `--start-address=VALUE` and `--stop-address=VALUE`.

@@ -185,6 +185,26 @@ pub(super) fn lift(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
         return Some(vec![destination(dst, value(src, dst.width, i, c)?, i, c)?]);
     }
     let (root, w) = vector(dst, c)?;
+    if c.arch.starts_with("arm64")
+        && i.operands.len() == 2
+        && matches!(w, 32 | 64)
+        && matches!(src.width, 32 | 64)
+        && matches!(src.arg, Arg::Reg { .. })
+        && (m == "scvtf" || (m == "fcvt" && vector(src, c).is_some() && src.width != w))
+    {
+        let op = if m == "fcvt" { "fcvt" } else { "scvtf" };
+        let event = Expr::op(
+            &format!("aarch64_{op}_f{w}"),
+            0,
+            vec![
+                Expr::reg("fpcr", 32),
+                Expr::reg("fpsr", 32),
+                value(src, src.width, i, c)?,
+            ],
+        );
+        let merged = Expr::reg(&root, 128);
+        return Some(fp_nodes(i, root, w, event, Some(merged), "fpsr"));
+    }
     let (operation, width, left, right, control, status) = if c.x86() && i.operands.len() == 2 {
         let w = if m.ends_with("ss") {
             32
@@ -210,23 +230,35 @@ pub(super) fn lift(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
     ];
     let family = if c.x86() { "sse" } else { "aarch64" };
     let event = Expr::op(&format!("{family}_{operation}_f{width}"), 0, input);
+    let merge = if c.x86() {
+        None
+    } else {
+        Some(Expr::reg(&vector(left, c)?.0, 128))
+    };
+    Some(fp_nodes(i, root, width, event, merge, status))
+}
+
+fn fp_nodes(
+    i: &Instruction,
+    root: String,
+    width: u16,
+    event: Expr,
+    merge: Option<Expr>,
+    status: &str,
+) -> Vec<Node> {
     // A single architectural FP operation observes rounding control and may raise an
     // exception. Both its numeric bits and status flags derive from that same event.
     let result = Expr::op("fp_result", width, vec![Expr::reg("fp_event", 0)]);
-    let result = if c.x86() {
-        Expr::op("insert_low", 128, vec![Expr::reg(&root, 128), result])
-    } else {
+    let result = if let Some(upper) = merge {
         Expr::op(
             "arm_scalar_fp_write",
             128,
-            vec![
-                Expr::reg("fpcr", 32),
-                Expr::reg(&vector(left, c)?.0, 128),
-                result,
-            ],
+            vec![Expr::reg("fpcr", 32), upper, result],
         )
+    } else {
+        Expr::op("insert_low", 128, vec![Expr::reg(&root, 128), result])
     };
-    Some(vec![
+    vec![
         raw_node(i, 0, "fp_eval", Some("fp_event".into()), event),
         raw_node(i, 1, "assign", Some(root), result),
         raw_node(
@@ -236,5 +268,5 @@ pub(super) fn lift(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
             Some(status.into()),
             Expr::op("fp_status", 32, vec![Expr::reg("fp_event", 0)]),
         ),
-    ])
+    ]
 }

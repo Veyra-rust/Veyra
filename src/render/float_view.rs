@@ -110,7 +110,7 @@ pub(crate) fn project(p: &mut Program) {
     // event in that case. The IR command always uses the architectural event.
     let show_numeric = p.blocks.iter().flat_map(|b| &b.nodes).all(|n| {
         if n.kind=="fp_eval" {
-            return matches!(&n.expr.term, Term::Apply(op,a) if a.len()==4 && operator(op).is_some());
+            return matches!(&n.expr.term, Term::Apply(op,a) if (a.len()==4 && operator(op).is_some()) || (a.len()==3 && conversion(op).is_some()));
         }
         if matches!(n.kind.as_str(), "fp_status" | "phi") {
             return true;
@@ -131,10 +131,10 @@ pub(crate) fn project(p: &mut Program) {
         n.origins.dedup();
         if show_numeric {
             if n.kind == "fp_eval"
-                && let Term::Apply(_, a) = &mut n.expr.term
+                && let Term::Apply(op, a) = &mut n.expr.term
             {
                 n.kind = "numeric_fp".into();
-                n.expr.bits = a[2].bits;
+                n.expr.bits = conversion(op).map_or(a[2].bits, |(_, w)| w);
                 a.drain(..2);
             } else if n.kind == "fp_status" {
                 n.kind = "assign".into();
@@ -151,4 +151,9 @@ pub(super) fn operator(op: &str) -> Option<&'static str> {
         "aarch64_div_f32" | "aarch64_div_f64" => "/",
         _ => return None,
     })
+}
+
+pub(super) fn conversion(op: &str) -> Option<(bool, u16)> {
+    let (kind, width) = op.strip_prefix("aarch64_")?.split_once("_f")?;
+    matches!(kind, "fcvt" | "scvtf").then_some((kind == "fcvt", width.parse().ok()?))
 }

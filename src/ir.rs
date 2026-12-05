@@ -712,6 +712,7 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
                             | "orr"
                             | "eor"
                             | "lsl"
+                            | "sxtw"
                     ))
         })
     {
@@ -786,6 +787,19 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
             Expr::op("shl", width, vec![read(1)?, read(2)?])
         }
         "mov" | "movabs" | "movz" if ops.len() == 2 => read(1)?,
+        "sxtw"
+            if c.arch.starts_with("arm64")
+                && ops.len() == 2
+                && width == 64
+                && ops[1].width == 32
+                && ops[1].transform.is_none_or(|t| {
+                    t.amount == 0
+                        && t.shift.is_none()
+                        && t.extend.is_some_and(|e| e.bits() == 32 && e.signed())
+                }) =>
+        {
+            Expr::op("sext", 64, vec![c.val(&ops[1], 32, i)?])
+        }
         "movzx" | "movsx" | "movsxd" if c.x86() && ops.len() == 2 => {
             let w = ops[1].width;
             if !matches!(w, 8 | 16 | 32) || w > width {
@@ -1019,6 +1033,7 @@ fn apply_call_interface(
         abi.ret
     };
     n.call = Some(crate::calls::Call {
+        stack_pointer: None,
         result_location,
         tail_transfer,
         result_members: proto
@@ -1307,6 +1322,14 @@ pub(crate) fn lift_with_calls(
         }
         for n in &mut b.nodes {
             resolve(&mut n.expr, &state);
+            if let Some(c) = &mut n.call
+                && c.prototype.variadic
+            {
+                c.stack_pointer = Some(Expr {
+                    bits: 64,
+                    term: Term::Value(state.get("sp").cloned().unwrap_or_else(|| "sp_in".into())),
+                });
+            }
             if interfaces.macho && n.kind == "return" {
                 return_memory.insert(n.id.clone(), state["memory"].clone());
             }
@@ -1375,7 +1398,7 @@ pub(crate) fn lift_with_calls(
         }
     }
     let (mut stack_parameters, stack_calls) = if interfaces.macho {
-        stack_args::analyze(f.entry, &blocks, interfaces.declaration.as_ref(), &frame)
+        stack_args::analyze(f.entry, &blocks, interfaces.declaration.as_ref(), &f.graph)
     } else {
         (vec![], vec![])
     };

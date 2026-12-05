@@ -74,6 +74,10 @@ pub struct Argument {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prototype {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub variadic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnamed_stack_start: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_parameters: Vec<ir::object_args::Parameter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -141,6 +145,8 @@ pub struct ResultLocation {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Call {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_pointer: Option<ir::Expr>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tail_transfer: bool,
     /// Index in the call expression, separate from the source argument slots.
@@ -276,6 +282,8 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
         })
         .collect();
     Some(Prototype {
+        variadic: false,
+        unnamed_stack_start: None,
         object_parameters: program.object_parameters.clone(),
         stack_parameters: program.stack_parameters.clone(),
         result_storage: program.result_storage.clone(),
@@ -593,7 +601,8 @@ impl Recovery<'_> {
         }
         let declared = self.declaration(target);
         if declared.as_ref().is_some_and(|d| {
-            d.result_storage.is_none()
+            !d.variadic
+                && d.result_storage.is_none()
                 && d.stack_parameters.is_empty()
                 && d.object_parameters.is_empty()
         }) {

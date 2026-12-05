@@ -145,6 +145,13 @@ fn target(e: &Edge) -> String {
     )
 }
 fn stack_name_for_argument(slot: &StackParameter) -> Option<String> {
+    if slot.unnamed_slot_bytes.is_some() {
+        let kind = if slot.floating_point { "f" } else { "u" };
+        return Some(format!(
+            "unnamed_{kind}{}_at(entry_sp + {})",
+            slot.bits, slot.offset
+        ));
+    }
     let root = slot
         .name
         .as_deref()
@@ -207,7 +214,21 @@ impl<'nodes> Writer<'nodes> {
                 }
             }
             if let Some(call) = self.stack_calls.get(n.id.as_str()) {
+                for w in call
+                    .unconsumed_candidates
+                    .iter()
+                    .flat_map(|s| &s.reaching.definitions)
+                {
+                    src.extend(&w.definition_instructions);
+                    ids.insert(w.ir.clone());
+                }
                 for m in &call.members {
+                    if let Some(flow) = &m.value_flow {
+                        for c in &flow.conversions {
+                            src.insert(c.site.instruction);
+                            ids.insert(c.site.ir.clone());
+                        }
+                    }
                     for w in m
                         .reaching
                         .definitions
@@ -370,11 +391,12 @@ impl<'nodes> Writer<'nodes> {
                             .last()
                             .and_then(|n| self.incoming_loads.get(n.id.as_str()))
                         && bits == slot.bits
-                        && self
-                            .addresses
-                            .stack_offset(&args[1])
-                            .and_then(|o| u64::try_from(o).ok())
-                            == Some(slot.offset)
+                        && (slot.unnamed_slot_bytes.is_some()
+                            || self
+                                .addresses
+                                .stack_offset(&args[1])
+                                .and_then(|o| u64::try_from(o).ok())
+                                == Some(slot.offset))
                         && let Some(name) = stack_name_for_argument(slot)
                     {
                         return if self.stack_copy_pointers.contains(&slot.offset) {
@@ -622,8 +644,20 @@ impl<'nodes> Writer<'nodes> {
                     let Term::Apply(op, args) = &n.expr.term else {
                         unreachable!()
                     };
-                    let operator = float_view::operator(op).unwrap();
                     let mut from = vec![n];
+                    if let Some((from_float, width)) = float_view::conversion(op) {
+                        let input = self.expr(&args[0], &mut from);
+                        let value = if from_float {
+                            self.float_value(input, args[0].bits)
+                        } else {
+                            format!("(i{})({input})", args[0].bits)
+                        };
+                        let dest = &self.effects[n.dest.as_ref().unwrap()];
+                        let ty = fp_type(width);
+                        self.line(indent, format!("{ty} {dest} = ({ty})({value});"), &from);
+                        continue;
+                    }
+                    let operator = float_view::operator(op).unwrap();
                     let mut operand = |idx: usize| {
                         if let Some((slot, u)) = self.stack_uses.get(&(n.id.as_str(), idx))
                             && slot.bits == u.bits
@@ -748,7 +782,7 @@ impl<'nodes> Writer<'nodes> {
                                 && !m.reaching.unknown
                                 && !m.reaching.may_be_unwritten
                                 && w.offset == slot.offset
-                                && w.value.bits == slot.bits
+                                && w.value.bits >= slot.bits
                             {
                                 let mut safe = true;
                                 w.value.walk(&mut |e| {
@@ -763,15 +797,34 @@ impl<'nodes> Writer<'nodes> {
                                                 | "and"
                                                 | "or"
                                                 | "xor"
+                                                | "fp_result"
+                                                | "sext"
                                         );
                                     }
                                 });
                                 if safe {
-                                    value = self.expr(&w.value, &mut from);
+                                    value = self.expr(&w.value.clone().cast(slot.bits), &mut from);
                                 }
                             }
                             if slot.floating_point {
                                 value = self.float_value(value, slot.bits);
+                            }
+                            if let Some(flow) = &m.value_flow
+                                && flow.promoted_to.as_deref() == Some("int")
+                                && let Some(name) = &flow.source_parameter
+                            {
+                                value = format!("(int){}", ident(name));
+                            }
+                            if slot.unnamed_slot_bytes.is_some()
+                                && matches!(
+                                    m.supply,
+                                    Some(
+                                        crate::ir::stack_args::Supply::OverlapsCallerRead
+                                            | crate::ir::stack_args::Supply::Unconfirmed
+                                    )
+                                )
+                            {
+                                value = format!("unknown_unnamed_at(call_sp + {})", slot.offset);
                             }
                             if slot.source_position.is_none() {
                                 value = format!(
@@ -801,7 +854,23 @@ impl<'nodes> Writer<'nodes> {
                         }
                         args.push(value);
                     }
-                    if !proto.formals.is_empty() {
+                    if !proto.formals.is_empty() || proto.variadic {
+                        let mut unnamed = Vec::new();
+                        if let Some(transfer) = self.stack_calls.get(n.id.as_str()) {
+                            let last_prepared = transfer.members.iter().rposition(|m|
+                                m.parameter.unnamed_slot_bytes.is_some() && matches!(m.supply,
+                                    Some(crate::ir::stack_args::Supply::ObservedStore | crate::ir::stack_args::Supply::PartialOrPathDependent)));
+                            if let Some(last) = last_prepared {
+                                for m in transfer.members[..=last]
+                                    .iter()
+                                    .filter(|m| m.parameter.unnamed_slot_bytes.is_some())
+                                {
+                                    if let Some(value) = args.get(m.parameter.position) {
+                                        unnamed.push(value.clone());
+                                    }
+                                }
+                            }
+                        }
                         args = proto
                             .formals
                             .iter()
@@ -852,6 +921,7 @@ impl<'nodes> Writer<'nodes> {
                                 }
                             })
                             .collect();
+                        args.extend(unnamed);
                     }
                     let storage_name = call.result_location.as_ref().map(|loc| {
                         let addr = self.expr(&operands[loc.operand], &mut from);
@@ -914,6 +984,27 @@ impl<'nodes> Writer<'nodes> {
                         " /* inferred arguments */"
                     };
                     let mut forwarded = String::new();
+                    if let Some(c) = self.stack_calls.get(n.id.as_str()) {
+                        for m in &c.members {
+                            if m.parameter.unnamed_slot_bytes.is_some()
+                                && matches!(
+                                    m.supply,
+                                    Some(
+                                        crate::ir::stack_args::Supply::Unconfirmed
+                                            | crate::ir::stack_args::Supply::OverlapsCallerRead
+                                    )
+                                )
+                            {
+                                forwarded.push_str(&format!(" /* callee read at call_sp + {}, argument supply unconfirmed */",m.parameter.offset));
+                            }
+                        }
+                        for s in &c.unconsumed_candidates {
+                            forwarded.push_str(&format!(
+                                " /* {} bytes stored at call_sp + {}, no observed callee read */",
+                                s.stored_bytes, s.offset
+                            ));
+                        }
+                    }
                     if let Some(invocation) = self.object_calls.get(n.id.as_str()) {
                         for binding in &invocation.arguments {
                             if binding.observation == Observation::ForwardedAddress
@@ -1345,6 +1436,9 @@ impl CLike {
                     "{} {name}{note}",
                     f.type_name.as_deref().unwrap_or("unknown")
                 ));
+            }
+            if d.variadic {
+                args.push("...".into());
             }
             (
                 d.return_type

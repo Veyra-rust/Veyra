@@ -41,6 +41,11 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000, *, candid
             return {lane["register"]: value for lane, value in zip(lanes, a)}
         if op in ("zext", "trunc"):
             return a[0] % (1 << w)
+        if op == "sext":
+            width = args[0]["bits"]
+            return ((a[0] ^ (1 << (width-1))) - (1 << (width-1))) % (1 << w)
+        if op == "or":
+            return a[0] | a[1]
         if op == "insert_low":
             mask = (1 << args[1]["bits"]) - 1
             return a[0] & ~mask | a[1] & mask
@@ -55,6 +60,13 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000, *, candid
             _, operation, fmt = op.split("_")
             width = int(fmt[1:])
             assert a[0] == 0
+            if operation in ("fcvt", "scvtf"):
+                src_width = args[2]["bits"]
+                if operation == "fcvt":
+                    num = bits_float(a[2], src_width)
+                else:
+                    num = (a[2] ^ (1 << (src_width-1))) - (1 << (src_width-1))
+                return float_bits(num, width), a[1]
             x, y = (bits_float(v, width) for v in a[2:])
             return float_bits({"add": lambda: x+y, "sub": lambda: x-y, "mul": lambda: x*y}[operation](), width), a[1]
         if op in ("load", "stack_argument"):

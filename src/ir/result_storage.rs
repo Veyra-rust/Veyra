@@ -294,6 +294,18 @@ impl<'a> Analysis<'a> {
                 }
                 Some(Address::entry(v))
             }
+            Term::Apply(op, a) if op == "or" => {
+                // Darwin aligns entry SP to 16. Only its low four bits are known.
+                let Term::Constant(mask @ 0..=15) = a[1].term else {
+                    return None;
+                };
+                let mut p = self.address(&a[0], budget)?;
+                if p.base != "sp_in" {
+                    return None;
+                }
+                p.off |= mask as i64;
+                Some(p)
+            }
             Term::Apply(op, a) if matches!(op.as_str(), "add" | "sub") => {
                 let Term::Constant(c) = a[1].term else {
                     return None;
