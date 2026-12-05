@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scalar {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub floating_point: bool,
     pub name: String,
     pub bits: u16,
     pub pointer: bool,
@@ -21,6 +23,8 @@ pub struct Scalar {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Argument {
+    /// ABI view of the backing register (for example w0, s0 or d0).
+    pub abi_register: String,
     pub position: usize,
     pub register: String,
     pub bits: u16,
@@ -32,6 +36,10 @@ pub struct Argument {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prototype {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_fp_result_bits: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_order_unknown: bool,
     pub name: String,
     pub target: u64,
     pub provenance: String,
@@ -46,6 +54,28 @@ pub struct Prototype {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observed_caller_stack: bool,
 }
+impl Prototype {
+    pub fn fp_result_bits(&self) -> Option<u16> {
+        self.return_type
+            .as_ref()
+            .filter(|ty| ty.floating_point)
+            .map(|ty| ty.bits)
+            .or(self.inferred_fp_result_bits)
+    }
+}
+
+pub(crate) fn view(root: &str, bits: u16) -> String {
+    if let Some(i) = root.strip_prefix('v') {
+        format!("{}{i}", if bits == 32 { "s" } else { "d" })
+    } else if let Some(i) = root.strip_prefix('x')
+        && bits <= 32
+    {
+        format!("w{i}")
+    } else {
+        root.into()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Call {
     #[serde(flatten)]
@@ -77,6 +107,8 @@ pub struct PointerLayout {
 }
 #[derive(Default)]
 pub(crate) struct Interfaces {
+    pub macho: bool,
+    pub fp_caller_uses: Vec<crate::returns::CallerUse>,
     pub caller_uses: Vec<crate::returns::CallerUse>,
     pub caller_diagnostic: Option<String>,
     pub layouts: Option<BTreeMap<usize, PointerLayout>>,
@@ -114,15 +146,31 @@ fn direct(image: &Image, i: &Instruction, stubs: &BTreeSet<usize>) -> Option<u64
 
 fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Option<Prototype> {
     let signature = &program.signature;
-    if signature.parameters.is_empty() {
+    if signature.parameters.is_empty() && signature.fp_result_bits.is_none() {
         return None;
     }
+    let bank_start = signature
+        .parameters
+        .iter()
+        .filter_map(|p| abi.args.iter().position(|&r| r == p.register))
+        .max()
+        .map_or(0, |n| n + 1);
+    let mixed = bank_start != 0
+        && signature
+            .parameters
+            .iter()
+            .any(|p| p.register.starts_with('v'));
     let parameters = signature
         .parameters
         .iter()
         .filter_map(|p| {
             Some(Argument {
-                position: abi.args.iter().position(|&r| r == p.register)?,
+                abi_register: view(&p.register, p.observed_bits),
+                position: if let Some(v) = p.register.strip_prefix('v') {
+                    bank_start + v.parse::<usize>().ok()?
+                } else {
+                    abi.args.iter().position(|&r| r == p.register)?
+                },
                 register: p.register.clone(),
                 bits: p.observed_bits,
                 pointer: p.address_operand,
@@ -133,6 +181,8 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
         })
         .collect();
     Some(Prototype {
+        source_order_unknown: mixed,
+        inferred_fp_result_bits: signature.fp_result_bits,
         name: image
             .name(target)
             .map_or_else(|| format!("sub_{target:x}"), str::to_owned),
@@ -232,6 +282,7 @@ impl Recovery<'_> {
             }
         }
         Ok(Interfaces {
+            macho: true,
             declaration: self.declaration(f.entry),
             sites,
             ..Default::default()
@@ -280,6 +331,9 @@ impl Recovery<'_> {
                     self.engine.components.lifter.as_ref(),
                     &interfaces,
                 )?;
+                result
+                    .fp_caller_uses
+                    .extend(ir::fp_abi::caller_uses(entry, &program, &verified));
                 result.caller_uses.extend(crate::returns::caller_uses(
                     entry,
                     &program.blocks,

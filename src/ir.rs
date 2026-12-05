@@ -1,6 +1,7 @@
 //! Bit-vector expressions and effect-aware, register/memory SSA.
 pub(crate) mod a64_auth;
 mod a64_memory;
+pub(crate) mod fp_abi;
 mod predication;
 mod vector;
 use crate::{
@@ -50,7 +51,7 @@ impl Expr {
             term: Term::Unknown(s.into()),
         }
     }
-    fn cast(self, bits: u16) -> Self {
+    pub(crate) fn cast(self, bits: u16) -> Self {
         if self.bits == bits {
             self
         } else {
@@ -897,7 +898,10 @@ fn clobbers(abi: &Abi, r: &str) -> bool {
         }
         "eax" => !matches!(r, "ebx" | "ebp" | "esi" | "edi" | "esp"),
         "x0" => {
-            r != "sp"
+            !matches!(
+                r,
+                "v8" | "v9" | "v10" | "v11" | "v12" | "v13" | "v14" | "v15"
+            ) && r != "sp"
                 && !r
                     .strip_prefix('x')
                     .and_then(|n| n.parse::<u8>().ok())
@@ -932,14 +936,28 @@ fn apply_call_interface(n: &mut Node, proto: &crate::calls::Prototype, abi: Abi,
         while operands.len() <= arg.position {
             operands.push(Expr::unknown("unobserved argument slot", bits));
         }
-        operands.push(Expr::reg(&arg.register, bits).cast(arg.bits));
+        let backing = if arg.register.starts_with('v') {
+            128
+        } else {
+            bits
+        };
+        operands.push(Expr::reg(&arg.register, backing).cast(arg.bits));
     }
     n.expr = Expr::op("call", 0, operands);
     let has_result = proto.return_type.as_ref().is_none_or(|ty| ty.bits != 0);
+    let root = if proto.fp_result_bits().is_some() {
+        "v0"
+    } else {
+        abi.ret
+    };
     n.call = Some(crate::calls::Call {
         prototype: proto.clone(),
-        result_register: has_result.then(|| abi.ret.to_owned()),
-        result_ssa: has_result.then(|| version(abi.ret, &n.id)),
+        result_register: has_result.then(|| {
+            proto
+                .fp_result_bits()
+                .map_or_else(|| abi.ret.to_owned(), |bits| crate::calls::view(root, bits))
+        }),
+        result_ssa: has_result.then(|| version(root, &n.id)),
     });
 }
 pub(crate) fn lift_with_calls(
@@ -986,6 +1004,9 @@ pub(crate) fn lift_with_calls(
                     && let Some(proto) = interfaces.sites.get(&i.address)
                 {
                     apply_call_interface(&mut n, proto, abi, bits);
+                    if proto.fp_result_bits().is_some() {
+                        registers.insert("v0".into(), 128);
+                    }
                 }
                 n.expr.walk(&mut |e| {
                     if let Term::Register(s) = &e.term {
@@ -1009,23 +1030,74 @@ pub(crate) fn lift_with_calls(
     } else {
         "xmm0"
     };
-    if interfaces.declaration.is_none()
-        && blocks
-            .iter()
-            .flat_map(|b| &b.nodes)
-            .any(|n| n.dest.as_deref() == Some(vector_result))
-    {
+    let declared_fp = interfaces
+        .declaration
+        .as_ref()
+        .and_then(|d| d.fp_result_bits());
+    let vector_candidate = interfaces.declaration.is_none()
+        && (!interfaces.fp_caller_uses.is_empty()
+            || blocks.iter().flat_map(|b| &b.nodes).any(|n| {
+                n.dest.as_deref() == Some(vector_result)
+                    || n.call
+                        .as_ref()
+                        .is_some_and(|c| c.prototype.fp_result_bits().is_some())
+            }));
+    if declared_fp.is_some() || vector_candidate {
+        registers.insert(vector_result.into(), 128);
         for ret in blocks
             .iter_mut()
             .flat_map(|b| &mut b.nodes)
             .filter(|n| n.kind == "return")
         {
-            ret.expr = Expr::op(
-                "abi_return_candidates",
-                0,
-                vec![ret.expr.clone(), Expr::reg(vector_result, 128)],
-            );
-            ret.text = Some("integer and vector result registers (inferred)".into());
+            let v = Expr::reg(vector_result, 128);
+            if let Some(bits) = declared_fp {
+                ret.expr = v.cast(bits);
+            } else {
+                ret.expr = Expr::op("abi_return_candidates", 0, vec![ret.expr.clone(), v]);
+                ret.text = Some("integer and vector result registers (inferred)".into());
+            }
+        }
+    }
+    if f.arch.starts_with("arm64") && abi.volatile.is_none() {
+        let saved = (8..=15)
+            .map(|i| format!("v{i}"))
+            .filter(|r| registers.contains_key(r))
+            .collect::<Vec<_>>();
+        for b in &mut blocks {
+            if saved.is_empty() {
+                break;
+            }
+            let mut nodes = Vec::new();
+            for n in b.nodes.drain(..) {
+                let call = n.kind == "call";
+                nodes.push(n);
+                if call {
+                    let call = nodes.last().unwrap();
+                    let pc = call.sources[0];
+                    for r in &saved {
+                        nodes.push(Node {
+                            id: format!("i{pc:x}_preserve_{r}"),
+                            sources: vec![pc],
+                            dest: Some(r.clone()),
+                            expr: Expr::op(
+                                "insert_low",
+                                128,
+                                vec![
+                                    Expr::unknown("call-clobbered upper SIMD bits", 128),
+                                    Expr::reg(r, 128).cast(64),
+                                ],
+                            ),
+                            kind: "assign".into(),
+                            origins: vec![],
+                            incoming: vec![],
+                            outputs: vec![],
+                            text: None,
+                            call: None,
+                        });
+                    }
+                }
+            }
+            b.nodes = nodes;
         }
     }
     registers.entry(abi.ret.into()).or_insert(bits);
@@ -1160,11 +1232,43 @@ pub(crate) fn lift_with_calls(
         b.nodes = phis;
     }
     let frame = crate::frame::recover(&blocks, &f.arch);
-    let signature = crate::types::signature_with_frame(&blocks, &abi, &frame);
-    let return_evidence = interfaces
-        .layouts
-        .as_ref()
-        .map(|_| crate::returns::collect(&blocks, f.entry, &frame, interfaces));
+    let mut signature = crate::types::signature_with_frame(&blocks, &abi, &frame);
+    if interfaces.macho {
+        fp_abi::analyze(
+            &blocks,
+            &mut signature,
+            declared_fp,
+            &interfaces.fp_caller_uses,
+        );
+        if let Some(bits) = signature.fp_result_bits
+            && declared_fp.is_none()
+        {
+            for ret in blocks
+                .iter_mut()
+                .flat_map(|b| &mut b.nodes)
+                .filter(|n| n.kind == "return")
+            {
+                if let Term::Apply(op, a) = &ret.expr.term
+                    && op == "abi_return_candidates"
+                {
+                    ret.expr = a[1].clone().cast(bits);
+                    ret.text = Some(format!(
+                        "{} result candidate (inferred)",
+                        signature.candidate_result_register
+                    ));
+                }
+            }
+        }
+    }
+    let return_evidence = interfaces.layouts.as_ref().map(|_| {
+        crate::returns::collect(
+            &blocks,
+            f.entry,
+            &frame,
+            interfaces,
+            signature.fp_result_bits,
+        )
+    });
     if let Some(ty) = interfaces
         .declaration
         .as_ref()
@@ -1183,6 +1287,17 @@ pub(crate) fn lift_with_calls(
             n.text = Some("DWARF return type".into());
         }
     }
+    let convention = if interfaces.macho
+        && (signature.fp_result_bits.is_some()
+            || signature
+                .parameters
+                .iter()
+                .any(|p| p.register.starts_with('v')))
+    {
+        "AAPCS64 scalar registers"
+    } else {
+        abi.name
+    };
     Ok(Program {
         return_evidence,
         pointer_layouts: interfaces.layouts.clone(),
@@ -1195,7 +1310,7 @@ pub(crate) fn lift_with_calls(
             .map(|p| p.register.clone())
             .collect(),
         signature,
-        convention: format!("{} (inferred)", abi.name),
+        convention: format!("{convention} (inferred)"),
         stack_accesses: slots.into_iter().collect(),
         blocks,
         eliminated: BTreeMap::new(),

@@ -27,6 +27,8 @@ Veyra can take a compiled function from a file on disk to assembly, a control-fl
 
 ## Verification and distribution
 
+- **ARM64 Mach-O floating-point calls.** Fixed-arity scalar declarations map independent integer and SIMD argument registers in source order. Low-lane SSA tracks float and double results, full-vector argument shuffles and the preserved low halves of `v8`–`v15`. The cross-architecture compiler fixtures compare both sides of a noncommutative call with native results. [Behavior and limits](docs/CALLS.md#scalar-floating-point-calls-on-arm64-mach-o)
+
 - **ARM64 Mach-O return values.** Each return records its incoming SSA register value, supporting instructions and any zero test that constrains it. A matched declaration can distinguish an integer, pointer or void result. When two setters compile to identical bytes and leave `x0` untouched, both show the same uncertainty without DWARF. Direct caller observations record the call address, use address and width. [Return evidence](docs/MACHO-PSEUDOCODE.md#return-evidence) · [Compiler fixtures](tests/return_matrix.py)
 
 - **ARM64 Mach-O field access.** Recovered pointer types preserve machine byte displacements in loads and stores. Exact DWARF layouts support integer and pointer members, including constant array-element accesses. The compiler matrix executes the emitted getter and setter against distinct values at bytes 4 and 32 and checks all bytes after each write. The local CoreVideo regression verifies both byte offsets and their instruction mappings. [Before and after](docs/MACHO-PSEUDOCODE.md#byte-offsets-and-named-fields)

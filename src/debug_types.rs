@@ -318,6 +318,7 @@ impl Index {
                     return Some(crate::calls::Scalar {
                         name,
                         bits: 64,
+                        floating_point: false,
                         pointer: true,
                         pointer_die: (r.kind == "pointer_type").then_some(r.offset),
                     });
@@ -325,7 +326,8 @@ impl Index {
                 "base_type"
                     if matches!(
                         r.attributes.get("encoding")?.as_str()?,
-                        "DW_ATE_boolean"
+                        "DW_ATE_float"
+                            | "DW_ATE_boolean"
                             | "DW_ATE_signed"
                             | "DW_ATE_signed_char"
                             | "DW_ATE_unsigned"
@@ -333,12 +335,16 @@ impl Index {
                     ) =>
                 {
                     let bytes = r.byte_size?;
-                    if !matches!(bytes, 1 | 2 | 4 | 8) {
+                    let floating_point = r.attributes["encoding"] == "DW_ATE_float";
+                    if !matches!(bytes, 1 | 2 | 4 | 8)
+                        || (floating_point && !matches!(bytes, 4 | 8))
+                    {
                         return None;
                     }
                     return Some(crate::calls::Scalar {
                         name,
                         bits: (8 * bytes) as u16,
+                        floating_point,
                         pointer: false,
                         pointer_die: None,
                     });
@@ -362,6 +368,7 @@ impl Index {
             Some(id) => self.scalar(id)?,
             None if chain.iter().all(|r| !r.has_type) => crate::calls::Scalar {
                 name: "void".into(),
+                floating_point: false,
                 bits: 0,
                 pointer: false,
                 pointer_die: None,
@@ -369,16 +376,28 @@ impl Index {
             None => return None,
         };
         let (formals, variadic) = self.formals(&chain);
-        if variadic || formals.len() > abi.args.len() {
+        if variadic || formals.len() > 16 {
             return None;
         }
         let mut parameters = Vec::with_capacity(formals.len());
+        let (mut gpr, mut simd) = (0, 0);
         for (position, child) in formals.into_iter().enumerate() {
             let chain = self.lineage(child.offset);
             let ty = self.scalar(chain.iter().find_map(|r| r.type_offset)?)?;
+            let register = if ty.floating_point {
+                if simd >= 8 {
+                    return None;
+                }
+                simd += 1;
+                format!("v{}", simd - 1)
+            } else {
+                gpr += 1;
+                abi.args.get(gpr - 1)?.to_string()
+            };
             parameters.push(crate::calls::Argument {
+                abi_register: crate::calls::view(&register, ty.bits),
                 position,
-                register: abi.args[position].to_string(),
+                register,
                 bits: ty.bits,
                 pointer: ty.pointer,
                 pointer_die: ty.pointer_die,
@@ -387,6 +406,8 @@ impl Index {
             });
         }
         Some(crate::calls::Prototype {
+            inferred_fp_result_bits: None,
+            source_order_unknown: false,
             name,
             target: pc,
             provenance: "DWARF subprogram entry".into(),

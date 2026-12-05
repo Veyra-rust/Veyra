@@ -1,4 +1,5 @@
 mod address;
+mod float_view;
 mod frame_view;
 use crate::{
     analysis::{Edge, Function},
@@ -55,6 +56,9 @@ pub trait Renderer {
     fn render(&self, function: &Function, ir: &Program, name: &str) -> Pseudocode;
 }
 pub struct CLike;
+fn fp_type(bits: u16) -> &'static str {
+    if bits == 32 { "float" } else { "double" }
+}
 fn ty(bits: u16) -> String {
     match bits {
         0 => "state".into(),
@@ -108,6 +112,8 @@ fn target(e: &Edge) -> String {
 struct Writer<'a> {
     exits: BTreeMap<&'a str, &'a crate::returns::Exit>,
     compact_return: bool,
+    return_register: &'a str,
+    fp_result_bits: Option<u16>,
     addresses: address::Addresses<'a>,
     lines: Vec<Line>,
     defs: BTreeMap<&'a str, &'a Node>,
@@ -157,6 +163,15 @@ impl<'nodes> Writer<'nodes> {
                 self.effects.get(v).cloned().unwrap_or_else(|| v.clone())
             }
             Term::Apply(op, args) => {
+                if op == "fp_result"
+                    && let Term::Value(v) = &args[0].term
+                    && self
+                        .defs
+                        .get(v.as_str())
+                        .is_some_and(|n| n.kind == "numeric_fp")
+                {
+                    return format!("bits_of_f{}({})", e.bits, self.effects.get(v).unwrap_or(v));
+                }
                 if let Some(cond) = op.strip_prefix("cc_")
                     && let Some(Expr {
                         term: Term::Value(v),
@@ -342,6 +357,12 @@ impl<'nodes> Writer<'nodes> {
             ir: ids.into_iter().collect(),
         });
     }
+    fn float_value(&self, value: String, bits: u16) -> String {
+        value
+            .strip_prefix(&format!("bits_of_f{bits}("))
+            .and_then(|v| v.strip_suffix(')'))
+            .map_or_else(|| format!("float_from_bits{bits}({value})"), str::to_owned)
+    }
     fn return_statement<'a>(&self, n: &'a Node, from: &mut Vec<&'a Node>) -> String
     where
         'nodes: 'a,
@@ -366,21 +387,27 @@ impl<'nodes> Writer<'nodes> {
             }
             _ => self.expr(&n.expr, from),
         };
+        let value = if let Some(bits) = self.fp_result_bits {
+            self.float_value(value, bits)
+        } else {
+            value
+        };
+        let reg = self.return_register;
         if typed {
             return format!("return {value};");
         }
         let mut statement = match exit.map(|e| e.origin) {
             Some(Origin::UnchangedInput | Origin::Unknown) => {
-                format!("return_control(); /* x0 = {value}; source return type unknown */")
+                format!("return_control(); /* {reg} = {value}; source return type unknown */")
             }
             Some(Origin::BranchCondition) => format!(
                 "return {value}; /* branch establishes x0 = {value}; source return type unknown */"
             ),
             Some(Origin::ForwardedCallResult) => format!(
-                "return {value}; /* forwarded call result in x0; source return type unknown */"
+                "return {value}; /* forwarded call result in {reg}; source return type unknown */"
             ),
             Some(Origin::Computed) => {
-                format!("return {value}; /* computed x0; source return type unknown */")
+                format!("return {value}; /* computed {reg}; source return type unknown */")
             }
             None => format!("return {value}; /* inferred return register */"),
         };
@@ -402,6 +429,22 @@ impl<'nodes> Writer<'nodes> {
                 continue;
             }
             match n.kind.as_str() {
+                "numeric_fp" => {
+                    let Term::Apply(op, args) = &n.expr.term else {
+                        unreachable!()
+                    };
+                    let operator = float_view::operator(op).unwrap();
+                    let mut from = vec![n];
+                    let mut operand = |e: &Expr| self.float_value(self.expr(e, &mut from), e.bits);
+                    let text = format!(
+                        "{} {} = {} {operator} {};",
+                        fp_type(n.expr.bits),
+                        self.effects.get(n.dest.as_ref().unwrap()).unwrap(),
+                        operand(&args[0]),
+                        operand(&args[1])
+                    );
+                    self.line(indent, text, &from);
+                }
                 "assign" | "phi" | "fp_eval" | "fp_status" => {
                     let after = if n.kind == "phi" {
                         format!("; /* predecessors {} */", n.incoming.join(", "))
@@ -468,6 +511,14 @@ impl<'nodes> Writer<'nodes> {
                                 from.push(*def)
                             }
                         });
+                        if let Some(param) = proto.parameters.iter().find(|p| p.position == pos) {
+                            if param.register.starts_with('v') {
+                                value = self.float_value(value, param.bits);
+                            }
+                            if proto.source_order_unknown {
+                                value = format!("/* {} */ {value}", param.abi_register);
+                            }
+                        }
                         if proto.complete
                             && let Some(param) = proto.parameters.get(pos)
                             && let Some(name) = &param.name
@@ -487,16 +538,18 @@ impl<'nodes> Writer<'nodes> {
                     {
                         format!(
                             "{} result_{} = ",
-                            proto
-                                .return_type
-                                .as_ref()
-                                .map_or("u64", |t| t.name.as_str()),
+                            proto.return_type.as_ref().map_or_else(
+                                || proto.fp_result_bits().map_or("u64", fp_type),
+                                |t| t.name.as_str()
+                            ),
                             n.id
                         )
                     } else {
                         String::new()
                     };
-                    let evidence = if proto.complete {
+                    let evidence = if proto.source_order_unknown {
+                        " /* register arguments, source order unknown */"
+                    } else if proto.complete {
                         ""
                     } else {
                         " /* inferred arguments */"
@@ -689,6 +742,7 @@ impl Renderer for CLike {
         passes: &[Box<dyn crate::ir::Pass + Send + Sync>],
     ) -> Pseudocode {
         let (candidates, copies) = frame_view::project(f, &mut p);
+        float_view::project(&mut p);
         for pass in passes {
             pass.run(&mut p);
         }
@@ -784,6 +838,11 @@ impl CLike {
         let mut narrow_values = BTreeMap::new();
         let mut used_results = BTreeSet::new();
         for n in p.blocks.iter().flat_map(|b| &b.nodes) {
+            if n.kind == "numeric_fp"
+                && let Some(dest) = &n.dest
+            {
+                effects.insert(dest.clone(), format!("fp_value_{}", n.id));
+            }
             for dest in &n.outputs {
                 if let Some(reg) = dest.strip_suffix(&format!("_{}", n.id)) {
                     let value = if let Some(call) = &n.call {
@@ -792,7 +851,13 @@ impl CLike {
                                 used_results.insert(dest.clone());
                             }
                             let name = format!("result_{}", n.id);
-                            if let Some(ty) = &call.prototype.return_type
+                            if let Some(bits) = call.prototype.fp_result_bits() {
+                                narrow_values.insert(
+                                    dest.clone(),
+                                    (bits, format!("bits_of_f{bits}({name})")),
+                                );
+                                format!("abi_v0_from_low{bits}({name})")
+                            } else if let Some(ty) = &call.prototype.return_type
                                 && ty.bits < 64
                             {
                                 narrow_values.insert(dest.clone(), (ty.bits, name.clone()));
@@ -856,7 +921,16 @@ impl CLike {
                     .map(ident)
                     .unwrap_or_else(|| format!("arg{}", p.position));
                 let ssa = format!("{}_in", p.register);
-                if p.bits < 64 {
+                if p.register.starts_with('v') {
+                    narrow_values.insert(
+                        ssa.clone(),
+                        (p.bits, format!("bits_of_f{}({name})", p.bits)),
+                    );
+                    effects.insert(
+                        ssa,
+                        format!("abi_{}_from_low{}({name})", p.register, p.bits),
+                    );
+                } else if p.bits < 64 {
                     narrow_values.insert(ssa.clone(), (p.bits, name.clone()));
                     effects.insert(
                         ssa,
@@ -891,6 +965,16 @@ impl CLike {
                         args.push(format!("unknown arg{}", args.len()));
                     }
                 }
+                if arg.register.starts_with('v') {
+                    let bits = arg.observed_bits;
+                    let name = format!("{}_in", crate::calls::view(&arg.register, bits));
+                    narrow_values.insert(
+                        format!("{}_in", arg.register),
+                        (bits, format!("bits_of_f{bits}({name})")),
+                    );
+                    args.push(format!("{} {name}", fp_type(bits)));
+                    continue;
+                }
                 let ty = if arg.address_operand {
                     "ptr".into()
                 } else {
@@ -898,9 +982,19 @@ impl CLike {
                 };
                 args.push(format!("{ty} {}_in", arg.register));
             }
-            ("unknown", args.join(", "), p.convention.as_str())
+            (
+                "unknown",
+                args.join(", "),
+                if p.signature.source_order_unknown {
+                    "inferred register inputs, source order unknown"
+                } else {
+                    p.convention.as_str()
+                },
+            )
         };
         let mut w = Writer {
+            return_register: p.return_evidence.as_ref().map_or("x0", |r| &r.register),
+            fp_result_bits: p.signature.fp_result_bits,
             exits: p
                 .return_evidence
                 .iter()
@@ -933,6 +1027,19 @@ impl CLike {
             .flat_map(|e| &e.caller_uses)
             .map(|u| u.observed_bits)
             .collect::<BTreeSet<_>>();
+        let lane_note = if p.signature.fp_result_bits.is_some() {
+            format!(
+                ", {} in {}",
+                if p.declaration.is_some() {
+                    "result"
+                } else {
+                    "result candidate"
+                },
+                w.return_register
+            )
+        } else {
+            String::new()
+        };
         let caller_note = if widths.is_empty() {
             String::new()
         } else {
@@ -941,12 +1048,12 @@ impl CLike {
                 .map(u16::to_string)
                 .collect::<Vec<_>>()
                 .join("/");
-            format!(", {widths}-bit caller use of x0")
+            format!(", {widths}-bit caller use of {}", w.return_register)
         };
         w.line(
             0,
             format!(
-                "{result_ty} {}({args}) {{ /* {source}{return_note}{caller_note} */",
+                "{result_ty} {}({args}) {{ /* {source}{return_note}{lane_note}{caller_note} */",
                 ident(name)
             ),
             &[],

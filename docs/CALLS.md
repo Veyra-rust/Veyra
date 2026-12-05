@@ -91,3 +91,29 @@ python3 tests/macho_matrix.py --vra target/release/vra --cc /usr/bin/clang --cor
 ```
 
 Keep the object file until `dsymutil` finishes. The call matrix builds both ARM64 variants at `-O0` and `-O2`, with and without a companion. It evaluates optimized and unoptimized SSA against the C source, including unsigned overflow, swapped positions, a branch merge, forwarding, a write through a pointer and a returned pointer. Unknown external calls retain an explicit state boundary. A separate object-file fixture checks relocation targets, caller-saved and callee-saved registers, and a partial-width zero test. CoreVideo is an optional local input. [C fixture](../tests/fixtures/calls.c) · [Value checks](../tests/call_matrix.py) · [Mach-O regressions](../tests/macho_matrix.py)
+
+## Scalar floating-point calls on ARM64 Mach-O
+
+A matching DWARF declaration assigns ordinary float and double parameters to the low lanes of `v0` through `v7`. Integer and pointer parameters use their own register sequence. For `double adjust(unsigned mode, double a, double b)`, the source positions correspond to `w0`, `d0`, and `d1`. The return occupies `d0`. A float return occupies `s0`. Across a call, the low 64 bits of `v8` through `v15` survive and their upper halves become unknown. [Arm procedure call standard](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#simd-and-floating-point-registers)
+
+At `38a82e0`, the optimized `add_pair` fixture displayed an unknown declaration and returned `abi_return_candidates(x0_in, arm_scalar_fp_write(...))`. With the same binary and dSYM, its default pseudocode now reads:
+
+```c
+double add_pair(double a, double b) { /* DWARF subprogram entry, result in d0 */
+    double fp_value_i2e0_0 = a + b;
+    return fp_value_i2e0_0;
+}
+```
+
+In the optimized mixed caller, three `mov vN.16b, vM.16b` instructions save `a` in `v8` and swap the arguments in `v0` and `v1`. These are the call and addition from its default output:
+
+```c
+double result_i324_0 = adjust(/* unsigned int mode */ mode, /* double a */ b, /* double b */ a);
+double fp_value_i328_0 = a + result_i324_0;
+```
+
+With `mode = 1`, `a = 5.25` and `b = 1.75`, the callee receives `1.75` and `5.25`, returns `-3.5`, and the caller returns `1.75`. The compiler matrix executes the lifted caller and callee together and compares result bits with a native build of the same source. It checks float and double, poisoned upper SIMD bits, scalar identity and forwarded results at both optimization levels and on both architectures. [Fixtures and value checks](../tests/fp_call_matrix.py)
+
+Without a dSYM, numeric operations and known call operands supply evidence for the incoming lanes. An inferred mixed call labels its operands by ABI register and marks source order unknown. A lone `ret` gives no evidence for choosing float or double. A known caller that uses the returned scalar lane can supply its observed width. The declared type stays unknown.
+
+In all three JSON outputs, `return_evidence.register` identifies the scalar view, `backing_register` identifies `v0`, and each exit retains both the 128-bit SSA value and the scalar expression. The full IR retains the FPCR and FPSR inputs, FP event, status update and architectural vector write. The default view presents the numeric expression at its instruction and tracks folded copies in its assembly mappings. Recorded signature mapping currently covers fixed-arity, register-passed integer, pointer, float and double scalars. Stack overflow arguments, aggregates, extended precision and variadic signatures remain outside that mapping.

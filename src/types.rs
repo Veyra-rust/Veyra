@@ -20,6 +20,10 @@ pub struct StackParameter {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Signature {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp_result_bits: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_order_unknown: bool,
     pub parameters: Vec<Parameter>,
     #[serde(default)]
     pub stack_parameter_candidates: Vec<StackParameter>,
@@ -185,6 +189,8 @@ pub(crate) fn signature_with_frame(blocks: &[IrBlock], abi: &Abi, frame: &Frame)
         }
     }
     Signature {
+        fp_result_bits: None,
+        source_order_unknown: false,
         stack_parameter_candidates: stack_parameters(frame, abi),
         parameters: abi.args.iter().filter_map(|r| params.remove(*r)).collect(),
         candidate_result_register: abi.ret.into(),

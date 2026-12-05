@@ -18,7 +18,7 @@ const GRAPH: &str = if cfg!(feature = "legacy-capstone") {
 } else {
     "cfg-13-opstone"
 };
-const IR: &str = "ir-12";
+const IR: &str = "ir-13";
 const INDEX: &str = "index-6";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Found {

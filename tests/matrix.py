@@ -15,6 +15,7 @@ import a64_tables
 import call_matrix
 import field_matrix
 import return_matrix
+import fp_call_matrix
 import macho_matrix
 import arm_matrix
 import partial_elf
@@ -221,6 +222,7 @@ def main():
             call_matrix.verify(vra, args.cc, root)
             field_matrix.verify(vra, args.cc, root)
             return_matrix.verify(vra, args.cc, root)
+            fp_call_matrix.verify(vra, args.cc, root)
         a64_memory.verify(vra, args.cc, root)
         vector_matrix.verify(vra, args.cc, root)
         # Inspect a licensed third-party object from the decoder installed for this build.

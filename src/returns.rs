@@ -59,6 +59,8 @@ pub struct CallerUse {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Evidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_register: Option<String>,
     pub register: String,
     pub declared_type: Option<Scalar>,
     pub declaration_provenance: Option<String>,
@@ -117,6 +119,18 @@ impl Definitions<'_> {
                     .iter()
                     .map(|arg| self.resolve(arg, trace, depth - 1))
                     .collect();
+                if op == "trunc"
+                    && values[0].bits == 128
+                    && let Some(low) = crate::ir::fp_abi::low_input(&values[0], e.bits)
+                {
+                    if low.bits == e.bits {
+                        return low.clone();
+                    }
+                    return Expr {
+                        bits: e.bits,
+                        term: Term::Apply("trunc".into(), vec![low.clone()]),
+                    };
+                }
                 if op == "phi"
                     && let Some(first) = values.first()
                     && values.iter().all(|v| v == first)
@@ -160,6 +174,7 @@ pub(crate) fn collect(
     entry: u64,
     frame: &Frame,
     interfaces: &Interfaces,
+    fp_bits: Option<u16>,
 ) -> Evidence {
     let mut nodes = BTreeMap::new();
     for n in blocks.iter().flat_map(|b| &b.nodes) {
@@ -207,7 +222,23 @@ pub(crate) fn collect(
                 };
                 Origin::BranchCondition
             } else {
-                defs.origin(&value)
+                if fp_bits.is_some() {
+                    let low = match &value.term {
+                        Term::Apply(op, a) if op == "trunc" => &a[0],
+                        _ => &value,
+                    };
+                    match &low.term {
+                        Term::Value(v) if v == "v0_in" => Origin::UnchangedInput,
+                        Term::Value(v)
+                            if defs.nodes.get(v.as_str()).is_some_and(|n| n.kind == "call") =>
+                        {
+                            Origin::ForwardedCallResult
+                        }
+                        _ => defs.origin(&value),
+                    }
+                } else {
+                    defs.origin(&value)
+                }
             };
             let observed_bits = match &value.term {
                 Term::Apply(op, a) if op == "zext" => Some(a[0].bits),
@@ -217,7 +248,10 @@ pub(crate) fn collect(
             exits.push(Exit {
                 instruction: n.sources[0],
                 ir: n.id.clone(),
-                register_value: register.clone(),
+                register_value: match &register.term {
+                    Term::Apply(op, a) if fp_bits.is_some() && op == "trunc" => a[0].clone(),
+                    _ => register.clone(),
+                },
                 value,
                 origin,
                 observed_bits,
@@ -229,11 +263,16 @@ pub(crate) fn collect(
     }
     let decl = interfaces.declaration.as_ref();
     Evidence {
-        register: "x0".into(),
+        backing_register: fp_bits.map(|_| "v0".into()),
+        register: fp_bits.map_or_else(|| "x0".into(), |w| crate::calls::view("v0", w)),
         declared_type: decl.and_then(|d| d.return_type.clone()),
         declaration_provenance: decl.map(|d| d.provenance.clone()),
         exits,
-        caller_uses: interfaces.caller_uses.clone(),
+        caller_uses: if fp_bits.is_some() {
+            interfaces.fp_caller_uses.clone()
+        } else {
+            interfaces.caller_uses.clone()
+        },
         caller_diagnostic: interfaces.caller_diagnostic.clone(),
     }
 }

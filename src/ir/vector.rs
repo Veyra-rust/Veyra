@@ -96,6 +96,14 @@ pub(super) fn lift(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
     if !i.operands.iter().any(|o| vector(o, c).is_some()) {
         return None;
     }
+    if c.arch.starts_with("arm64")
+        && m == "mov"
+        && i.operands.len() == 2
+        && dst.arrangement == Some([16, 8])
+        && src.arrangement == dst.arrangement
+    {
+        return Some(vec![destination(dst, value(src, 128, i, c)?, i, c)?]);
+    }
     if let Some([lanes, lane]) = dst.arrangement {
         if !c.arch.starts_with("arm64")
             || !matches!(m, "add" | "sub")

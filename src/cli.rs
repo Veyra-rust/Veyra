@@ -812,8 +812,9 @@ pub fn print(w: &mut impl Write, cmd: &str, mut v: Value, o: &Options) -> Result
             for exit in evidence["exits"].as_array().into_iter().flatten() {
                 writeln!(
                     w,
-                    "  return at {:#x}: x0 = {} ({})",
+                    "  return at {:#x}: {} = {} ({})",
                     exit["instruction"].as_u64().unwrap_or_default(),
+                    evidence["register"].as_str().unwrap_or("x0"),
                     ir_expr(&exit["value"]),
                     cell("", &exit["origin"])
                 )?;
