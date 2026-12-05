@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
+    IndirectStorage,
     UnchangedInput,
     Computed,
     ForwardedCallResult,
@@ -176,6 +177,7 @@ impl Definitions<'_> {
                 None if v.ends_with("_in") => Origin::Computed,
                 _ => Origin::Unknown,
             },
+            Term::Apply(op, _) if op == "indirect_result" => Origin::IndirectStorage,
             Term::Apply(op, _) if op == "phi" => Origin::Unknown,
             Term::Apply(_, _) | Term::Constant(_) => Origin::Computed,
             _ => Origin::Unknown,
@@ -221,7 +223,11 @@ pub(crate) fn collect(
                 remaining: 256,
                 complete: true,
             };
-            let mut value = defs.resolve(register, &mut trace, 32);
+            let mut value = if matches!(&register.term,Term::Apply(op,_) if op=="indirect_result") {
+                register.clone()
+            } else {
+                defs.resolve(register, &mut trace, 32)
+            };
             let condition = facts.get(&block.address).and_then(|(v, id, sites)| {
                 let same = v == register
                     || matches!(&v.term, Term::Apply(op, a)
@@ -292,6 +298,7 @@ pub(crate) fn collect(
                 instruction: n.sources[0],
                 ir: n.id.clone(),
                 register_value: match &register.term {
+                    Term::Apply(op, a) if op == "indirect_result" => a[0].clone(),
                     Term::Apply(op, a) if fp_bits.is_some() && op == "trunc" => a[0].clone(),
                     _ => register.clone(),
                 },
@@ -307,7 +314,9 @@ pub(crate) fn collect(
     let decl = interfaces.declaration.as_ref();
     Evidence {
         backing_register: fp_bits.map(|_| "v0".into()),
-        register: if decl.is_some_and(|d| d.unmapped_return) {
+        register: if decl.is_some_and(|d| d.result_storage.is_some()) {
+            "x8 (entry address)".into()
+        } else if decl.is_some_and(|d| d.unmapped_return) {
             "unmapped".into()
         } else if lanes.is_empty() {
             fp_bits.map_or_else(|| "x0".into(), |w| crate::calls::view("v0", w))
@@ -321,7 +330,9 @@ pub(crate) fn collect(
         declared_type: decl.and_then(|d| d.return_type.clone()),
         declaration_provenance: decl.map(|d| d.provenance.clone()),
         exits,
-        caller_uses: if fp_bits.is_some() || !lanes.is_empty() {
+        caller_uses: if decl.is_some_and(|d| d.result_storage.is_some()) {
+            vec![]
+        } else if fp_bits.is_some() || !lanes.is_empty() {
             interfaces.fp_caller_uses.clone()
         } else {
             interfaces.caller_uses.clone()

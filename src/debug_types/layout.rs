@@ -118,6 +118,75 @@ impl Index {
         Some(members)
     }
 
+    // A non-vector integer or pointer subobject excludes both the HFA and HVA
+    // register exceptions. Follow nested C arrays and members with a DIE budget.
+    fn has_integral_subobject(&self, id: usize, budget: &mut usize, depth: u8) -> bool {
+        let Some(r) = self.unqualified(id, &mut Qualifiers::default()) else {
+            return false;
+        };
+        if depth == 0
+            || *budget == 0
+            || r.attributes.contains_key("vector")
+            || r.attributes.contains_key("passing_convention")
+        {
+            return false;
+        }
+        *budget -= 1;
+        match r.kind {
+            "base_type" | "pointer_type" => self.scalar(id).is_some_and(|t| !t.floating_point),
+            "array_type" => {
+                self.storage_size(r, depth).is_some_and(|n| n > 0)
+                    && r.type_offset
+                        .is_some_and(|elem| self.has_integral_subobject(elem, budget, depth - 1))
+            }
+            "structure_type" | "union_type" => r
+                .children
+                .iter()
+                .filter_map(|c| self.records.get(c))
+                .any(|m| {
+                    m.kind == "member"
+                        && !m.attributes.contains_key("bit_size")
+                        && (r.kind == "union_type"
+                            || m.attributes
+                                .get("member_offset")
+                                .is_some_and(|o| o.is_u64()))
+                        && m.type_offset
+                            .is_some_and(|t| self.has_integral_subobject(t, budget, depth - 1))
+                }),
+            _ => false,
+        }
+    }
+
+    pub(super) fn result_storage(&self, id: usize) -> Option<crate::ir::result_storage::Storage> {
+        let t = self.unqualified(id, &mut Qualifiers::default())?;
+        let size = t.byte_size?;
+        if size <= 16
+            || !matches!(t.kind, "structure_type" | "union_type")
+            || t.attributes.contains_key("passing_convention")
+        {
+            return None;
+        }
+        // Four 128-bit members are the largest short-vector aggregate eligible
+        // for register return. Size alone cannot classify smaller aggregates.
+        if size <= 64
+            && self.composite_gprs(id).is_none()
+            && !self.has_integral_subobject(id, &mut 256, 16)
+        {
+            return None;
+        }
+        let fields = self
+            .layout_members(t, size)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| crate::ir::result_storage::Field {
+                offset: m.offset,
+                size: m.size,
+                name: m.name,
+            })
+            .collect();
+        Some(crate::ir::result_storage::Storage::new(Some(size), fields))
+    }
+
     pub(crate) fn pointer_layout(&self, id: usize) -> PointerLayout {
         let mut layout = PointerLayout::default();
         let Some(t) = self

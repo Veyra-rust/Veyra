@@ -3,6 +3,7 @@ pub(crate) mod a64_auth;
 mod a64_memory;
 pub(crate) mod fp_abi;
 mod predication;
+pub mod result_storage;
 mod vector;
 use crate::{
     Result,
@@ -96,6 +97,10 @@ pub struct IrBlock {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Program {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_storage: Option<result_storage::Storage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage_accesses: Vec<result_storage::Access>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_evidence: Option<crate::returns::Evidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -930,7 +935,14 @@ pub fn lift(f: &Function, format: &str, lifter: &dyn Lifter) -> Result<Program> 
 pub fn lift_with_abi(f: &Function, abi: Abi, lifter: &dyn Lifter) -> Result<Program> {
     lift_with_calls(f, abi, lifter, &Default::default())
 }
-fn apply_call_interface(n: &mut Node, proto: &crate::calls::Prototype, abi: Abi, bits: u16) {
+fn apply_call_interface(
+    n: &mut Node,
+    proto: &crate::calls::Prototype,
+    abi: Abi,
+    bits: u16,
+    tail_transfer: bool,
+) {
+    n.kind = "call".into();
     let mut operands = vec![Expr::reg("memory", 0)];
     for arg in &proto.parameters {
         while operands.len() <= arg.position {
@@ -948,8 +960,21 @@ fn apply_call_interface(n: &mut Node, proto: &crate::calls::Prototype, abi: Abi,
             operands.push(Expr::unknown("unmapped argument", bits));
         }
     }
+    let result_location = proto.result_storage.as_ref().map(|_| {
+        let index = operands.len();
+        operands.push(Expr::reg("x8", 64));
+        crate::calls::ResultLocation {
+            register: "x8".into(),
+            instruction: n.sources[0],
+            operand: index,
+        }
+    });
     n.expr = Expr::op("call", 0, operands);
-    let has_result = proto.result_lanes.is_empty()
+    let has_result = proto
+        .result_storage
+        .as_ref()
+        .is_none_or(|s| s.byte_size.is_none())
+        && proto.result_lanes.is_empty()
         && !proto.unmapped_return
         && proto.return_type.as_ref().is_none_or(|ty| ty.bits != 0);
     let root = if proto.fp_result_bits().is_some() {
@@ -958,6 +983,8 @@ fn apply_call_interface(n: &mut Node, proto: &crate::calls::Prototype, abi: Abi,
         abi.ret
     };
     n.call = Some(crate::calls::Call {
+        result_location,
+        tail_transfer,
         result_members: proto
             .result_lanes
             .iter()
@@ -1015,10 +1042,11 @@ pub(crate) fn lift_with_calls(
                 i.arm_mode.and_then(|m| m.arch()).unwrap_or(&f.arch),
                 &abi,
             ) {
-                if n.kind == "call"
+                let tail = n.kind == "jump" && interfaces.sites.contains_key(&i.address);
+                if (tail || n.kind == "call")
                     && let Some(proto) = interfaces.sites.get(&i.address)
                 {
-                    apply_call_interface(&mut n, proto, abi, bits);
+                    apply_call_interface(&mut n, proto, abi, bits, tail);
                     for lane in &proto.result_lanes {
                         registers.insert(lane.register.clone(), 128);
                     }
@@ -1035,6 +1063,9 @@ pub(crate) fn lift_with_calls(
                     registers.insert(dst.clone(), n.expr.bits);
                 }
                 nodes.push(n);
+                if tail {
+                    nodes.push(raw_node(i, 1, "return", None, Expr::reg(abi.ret, bits)));
+                }
             }
         }
         blocks.push(IrBlock {
@@ -1192,6 +1223,7 @@ pub(crate) fn lift_with_calls(
         }
         value
     }
+    let mut return_memory = BTreeMap::new();
     for b in &mut blocks {
         checkpoint()?;
         let mut state = BTreeMap::new();
@@ -1239,6 +1271,9 @@ pub(crate) fn lift_with_calls(
         }
         for n in &mut b.nodes {
             resolve(&mut n.expr, &state);
+            if interfaces.macho && n.kind == "return" {
+                return_memory.insert(n.id.clone(), state["memory"].clone());
+            }
             if matches!(n.kind.as_str(), "opaque" | "opaque_if" | "call" | "call_if") {
                 // Explicit state snapshot and fresh definitions prevent propagation across unknown effects.
                 if n.call.is_none() {
@@ -1303,6 +1338,52 @@ pub(crate) fn lift_with_calls(
             }
         }
     }
+    let declared_storage = interfaces
+        .declaration
+        .as_ref()
+        .and_then(|d| d.result_storage.as_ref());
+    let (mut result_storage, storage_accesses) = if interfaces.macho {
+        result_storage::analyze(
+            f.entry,
+            &blocks,
+            &return_memory,
+            declared_storage,
+            interfaces.declaration.is_none(),
+        )
+    } else {
+        (None, Vec::new())
+    };
+    if let Some(storage) = &mut result_storage {
+        storage.caller_reads.clone_from(&interfaces.storage_reads);
+        storage.incomplete |= !f.diagnostics.is_empty()
+            || blocks.iter().any(|b| {
+                b.edges.iter().any(|e| !e.local)
+                    && b.nodes.last().is_none_or(|n| n.kind != "return")
+            });
+    }
+    if declared_storage.is_some() {
+        signature.candidate_result_register = "x8 (entry address)".into();
+        for n in blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.nodes)
+            .filter(|n| n.kind == "return")
+        {
+            n.expr = Expr::op(
+                "indirect_result",
+                0,
+                vec![
+                    Expr {
+                        bits: 64,
+                        term: Term::Value("x8_in".into()),
+                    },
+                    Expr {
+                        bits: 0,
+                        term: Term::Value(return_memory[&n.id].clone()),
+                    },
+                ],
+            );
+        }
+    }
     let unmapped_return = interfaces
         .declaration
         .as_ref()
@@ -1343,7 +1424,7 @@ pub(crate) fn lift_with_calls(
             .flat_map(|b| &mut b.nodes)
             .filter(|n| n.kind == "return")
         {
-            if !unmapped_return && signature.result_lanes.is_empty() {
+            if declared_storage.is_none() && !unmapped_return && signature.result_lanes.is_empty() {
                 n.expr = if ty.bits == 0 {
                     Expr::op("void", 0, vec![])
                 } else {
@@ -1367,6 +1448,8 @@ pub(crate) fn lift_with_calls(
         abi.name
     };
     Ok(Program {
+        result_storage,
+        storage_accesses,
         return_evidence,
         pointer_layouts: interfaces.layouts.clone(),
         declaration: interfaces.declaration.clone(),

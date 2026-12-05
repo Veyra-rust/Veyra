@@ -313,6 +313,9 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                 Ok(p) => {
                     let mut result =
                         json!({"address":a,"recorded":recorded,"inferred":p.signature});
+                    if let Some(storage) = p.result_storage {
+                        result["result_storage"] = json!(storage);
+                    }
                     if let Some(r) = p.return_evidence {
                         result["return_evidence"] = json!(r);
                     }

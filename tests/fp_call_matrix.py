@@ -10,12 +10,13 @@ FIXTURES = Path(__file__).parent / "fixtures"
 POISON = 0xdeadbeefc0ffeeead15ea5edabad1dea
 
 
-def execute(programs, name, registers, calls):
+def execute(programs, name, registers, calls, memory=None, sp=0x10000):
     p = programs[name]
     blocks = {b["address"]: b for b in p["blocks"]}
     state = {f"{r}_in": v for r, v in registers.items()}
-    state.update(sp_in=0x10000, memory_in=0, fpcr_in=0, fpsr_in=0)
-    memory = {}
+    state.update(sp_in=sp, memory_in=0, fpcr_in=0, fpsr_in=0)
+    if memory is None:
+        memory = {}
 
     def read(e):
         op, v, w = e["op"], e["args"], e["bits"]
@@ -61,6 +62,14 @@ def execute(programs, name, registers, calls):
             return a[0]+1
         if op in ("add", "sub"):
             return (a[0]+a[1] if op == "add" else a[0]-a[1]) % (1 << w)
+        if op == "mul":
+            return (a[0]*a[1]) % (1 << w)
+        if op == "shl":
+            return (a[0] << a[1]) % (1 << w)
+        if op == "flags_sub":
+            return tuple(a)
+        if op == "indirect_result":
+            return a[0]
         if op in ("eq", "ne"):
             return (a[0] == a[1]) == (op == "eq")
         if op.startswith("ptrauth_"):
@@ -86,10 +95,17 @@ def execute(programs, name, registers, calls):
                 target = c["name"].lstrip("_")
                 inputs = n["expr"]["args"][1]
                 supplied = {a["register"]: read(inputs[a["position"]+1]) for a in c["parameters"]}
+                location = c.get("result_location")
+                if location:
+                    supplied[location["register"]] = read(inputs[location["operand"]])
                 calls.append((target, supplied))
-                low = execute(programs, target, supplied, calls)
+                low = execute(programs, target, supplied, calls, memory, sp)
                 for out in n["outputs"]:
                     state[out] = 0 if out.startswith(("fpcr_", "fpsr_", "memory_")) else POISON
+                if location:
+                    if c["result_ssa"]:
+                        state[c["result_ssa"]] = low
+                    continue
                 if c.get("result_members"):
                     assert set(low) == {m["register"] for m in c["result_members"]}
                     for member in c["result_members"]:
@@ -110,6 +126,8 @@ def execute(programs, name, registers, calls):
                 taken = bool(value)
             if n["dest"]:
                 state[n["dest"]] = value
+                if n["dest"].startswith("sp_"):
+                    sp = value
         edge = block["edges"][0 if taken else 1]
         pred, pc = hex(pc), edge["target"]
     raise AssertionError(name)

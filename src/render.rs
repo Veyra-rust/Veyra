@@ -16,6 +16,10 @@ pub struct Line {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pseudocode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_storage: Option<crate::ir::result_storage::Storage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage_accesses: Vec<crate::ir::result_storage::Access>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<crate::calls::Prototype>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_evidence: Option<crate::returns::Evidence>,
@@ -127,6 +131,7 @@ fn target(e: &Edge) -> String {
     )
 }
 struct Writer<'a> {
+    storage_accesses: BTreeMap<&'a str, &'a crate::ir::result_storage::Access>,
     aggregate_type: Option<&'a str>,
     exits: BTreeMap<&'a str, &'a crate::returns::Exit>,
     compact_return: bool,
@@ -263,6 +268,27 @@ impl<'nodes> Writer<'nodes> {
                 if self.addresses.enabled && matches!(op.as_str(), "load" | "store") {
                     let write = op == "store";
                     let bits = if write { args[2].bits } else { e.bits };
+                    if let Some(access) = from
+                        .last()
+                        .and_then(|n| self.storage_accesses.get(n.id.as_str()))
+                        && access.kind == *op
+                        && access.field.size * 8 == u64::from(bits)
+                    {
+                        let base = access.call_site.map_or_else(
+                            || "result_storage".into(),
+                            |pc| format!("result_storage_{pc:x}"),
+                        );
+                        let lvalue = if let Some(field) = &access.field.name {
+                            format!("{base}->{field}")
+                        } else {
+                            format!("*({} *)((u8 *){base} + {})", ty(bits), access.field.offset)
+                        };
+                        return if write {
+                            format!("{lvalue} = {}", self.expr(&args[2], from))
+                        } else {
+                            lvalue
+                        };
+                    }
                     let slot = from
                         .first()
                         .and_then(|n| self.slots.get(&(n.id.clone(), write)))
@@ -413,6 +439,9 @@ impl<'nodes> Writer<'nodes> {
                 format!("return_control(); /* {fields}; source grouping and return type unknown */")
             };
         }
+        if matches!(&n.expr.term,Term::Apply(op,_) if op=="indirect_result") {
+            return "return *result_storage;".into();
+        }
         let typed = n.text.as_deref() == Some("DWARF return type");
         let exit = self.exits.get(n.id.as_str()).copied().filter(
             |_| !matches!(&n.expr.term, Term::Apply(op, _) if op == "abi_return_candidates"),
@@ -439,6 +468,7 @@ impl<'nodes> Writer<'nodes> {
             return format!("return {value};");
         }
         let mut statement = match exit.map(|e| e.origin) {
+            Some(Origin::IndirectStorage) => "return *result_storage;".into(),
             Some(Origin::UnchangedInput | Origin::Unknown) => {
                 format!("return_control(); /* {reg} = {value}; source return type unknown */")
             }
@@ -544,7 +574,11 @@ impl<'nodes> Writer<'nodes> {
                     let proto = &call.prototype;
                     let mut from = vec![n];
                     let mut args = vec![];
-                    for (pos, arg) in operands.iter().skip(1).enumerate() {
+                    let end = call
+                        .result_location
+                        .as_ref()
+                        .map_or(operands.len(), |l| l.operand);
+                    for (pos, arg) in operands[1..end].iter().enumerate() {
                         let mut value = self.expr(arg, &mut from);
                         arg.walk(&mut |v| {
                             if let Term::Value(ssa) = &v.term
@@ -612,7 +646,25 @@ impl<'nodes> Writer<'nodes> {
                             })
                             .collect();
                     }
-                    let result = if call
+                    let storage_name = call.result_location.as_ref().map(|loc| {
+                        let addr = self.expr(&operands[loc.operand], &mut from);
+                        let name = format!("result_storage_{:x}", loc.instruction);
+                        let ty = proto.return_type.as_ref().map_or("u8", |t| t.name.as_str());
+                        self.line(
+                            indent,
+                            format!("{ty} *{name} = ({ty} *)({addr}); /* destination in x8 */"),
+                            &from,
+                        );
+                        name
+                    });
+                    let result = if let Some(storage) = &storage_name
+                        && proto
+                            .result_storage
+                            .as_ref()
+                            .is_some_and(|s| s.byte_size.is_some())
+                    {
+                        format!("*{storage} = ")
+                    } else if call
                         .result_members
                         .iter()
                         .any(|m| self.used_results.contains(&m.ssa))
@@ -641,7 +693,9 @@ impl<'nodes> Writer<'nodes> {
                     } else {
                         String::new()
                     };
-                    let evidence = if proto.source_order_unknown {
+                    let evidence = if call.tail_transfer {
+                        " /* tail transfer */"
+                    } else if proto.source_order_unknown {
                         " /* register arguments, source order unknown */"
                     } else if proto.complete {
                         ""
@@ -656,7 +710,10 @@ impl<'nodes> Writer<'nodes> {
                             "{result}{}({});{evidence}",
                             ident(&proto.name),
                             args.join(", ")
-                        ),
+                        ) + &storage_name
+                            .as_ref()
+                            .filter(|_| proto.return_type.is_none())
+                            .map_or_else(String::new, |s| format!(" /* x8 = {s} */")),
                         &from,
                     );
                 }
@@ -1116,7 +1173,15 @@ impl CLike {
                 },
             )
         };
+        if p.result_storage.is_some() {
+            effects.insert("x8_in".into(), "result_storage".into());
+        }
         let mut w = Writer {
+            storage_accesses: p
+                .storage_accesses
+                .iter()
+                .map(|a| (a.ir.as_str(), a))
+                .collect(),
             aggregate_type: p
                 .declaration
                 .as_ref()
@@ -1187,6 +1252,23 @@ impl CLike {
             ),
             &[],
         );
+        if let Some(storage) = &p.result_storage {
+            let ty = p
+                .declaration
+                .as_ref()
+                .and_then(|d| d.return_type.as_ref())
+                .map_or("u8", |t| t.name.as_str());
+            let note = if storage.byte_size.is_some() {
+                "caller-provided result"
+            } else {
+                "observed writes, source grouping unknown"
+            };
+            w.line(
+                1,
+                format!("{ty} *result_storage = ({ty} *)x8_in; /* {note} */"),
+                &[],
+            );
+        }
         for (name, (bits, off)) in declarations {
             w.line(
                 1,
@@ -1328,6 +1410,9 @@ impl CLike {
                 }
             }
             w.body(nodes, 1);
+            if nodes.last().is_some_and(|n| n.kind == "return") {
+                continue;
+            }
             if let Some(n) = control
                 && edges.len() == 2
             {
@@ -1471,6 +1556,8 @@ impl CLike {
             ));
         }
         Pseudocode {
+            result_storage: p.result_storage.clone(),
+            storage_accesses: p.storage_accesses.clone(),
             declaration: p.declaration.clone(),
             return_evidence: p.return_evidence.clone(),
             omitted_frame: vec![],

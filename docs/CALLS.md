@@ -133,10 +133,39 @@ double spread(Point p) {
 }
 ```
 
-Veyra checks the DWARF member offsets, aggregate size, and base types before assigning one SIMD register per element. It supports one to four float or double elements, including nested structures and fixed-size arrays. Overlapping homogeneous union members share a lane and retain its byte offset when field names are ambiguous. If the complete argument will not fit in the remaining SIMD registers, the whole argument goes on the stack. Later integer arguments can still use free general-purpose registers. Reading these stacked aggregates, mixed aggregate fields in general-purpose registers, indirect aggregate returns, and variadic interfaces remains outside this analysis. [Arm procedure call standard, sections 6.8–6.9](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#parameter-passing)
+Veyra checks the DWARF member offsets, aggregate size, and base types before assigning one SIMD register per element. It supports one to four float or double elements, including nested structures and fixed-size arrays. Overlapping homogeneous union members share a lane and retain its byte offset when field names are ambiguous. If the complete argument will not fit in the remaining SIMD registers, the whole argument goes on the stack. Later integer arguments can still use free general-purpose registers. Reading these stacked aggregates, mixed aggregate fields in general-purpose registers and variadic interfaces remains outside this analysis. [Arm procedure call standard, sections 6.8–6.9](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#parameter-passing)
 
 `signature`, `ir`, and `decompile --json` expose the same `declaration`. Its `formals` list preserves source argument order and records the mapping for each parameter. Its `parameters` list contains the mapped operands, indexed by `position` within the call and by `source_position` within the declaration. A partial mapping retains the declared return type. An IR call exposes each returned register version in `call.result_members`. Each exit in `return_evidence.exits` records the full register, projected value, and defining instruction addresses for each member.
 
 Without a matching declaration, the caller's subtraction establishes a 64-bit use of both post-call registers. The callee reports `d0 = d1_in` and `d1 = d0_in`. The register-use observations carry the call and use addresses. Source field names and grouping remain unknown.
 
 The fixture links separate caller and callee objects for ARM64 and ARM64e at `-O0` and `-O2`. The test executes the emitted SSA and compares it with native execution for both input orders. [Source fixture](../tests/fixtures/hfa.c) · [Caller](../tests/fixtures/hfa_caller.c) · [Numeric and provenance checks](../tests/hfa_matrix.py)
+
+## Caller-provided result storage on ARM64 Mach-O
+
+For an ordinary C aggregate returned in memory, the caller places the destination address in `x8` before the call. The first two integer arguments still arrive in `x0` and `x1`. The callee can copy or spill the address and reuse `x8` for arithmetic. A 24-byte structure containing three integers uses this convention. A 24-byte structure containing three doubles qualifies for return in `d0`, `d1` and `d2`. [Arm procedure call standard, result return](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#result-return)
+
+For the optimized `pack` fixture, a matching dSYM gives the following pseudocode.
+
+```c
+Words pack(uint64_t a, uint64_t b) { /* DWARF subprogram entry */
+    Words *result_storage = (Words *)x8_in; /* caller-provided result */
+    result_storage->first = a;
+    result_storage->second = b;
+    result_storage->diff = (a - b);
+    return *result_storage;
+}
+```
+
+With only the linked binary, the last store reads `*(u64 *)((u8 *)result_storage + 16) = (x0_in - x1_in);`. The caller's load at byte offset 16 links to the same store in both modes. To inspect that link, run the following against the compiled fixture. Omit the debug-file option to see the byte observations alone.
+
+```sh
+vra ir words.dylib --function weigh --debug-file "$dwarf" --json |
+    jq '.storage_accesses[] | select(.kind == "load" and .offset == 16)'
+```
+
+Each load records its instruction, IR ID, byte range and call site. Its `reaching.definitions` identify the function, store instruction, producing SSA expression and contributing instructions. `via_calls` lists calls from the reader toward the original writer, including verified direct tail transfers. A paired store contributes two IR IDs at one PC. Inspecting `pack` itself exposes `result_storage.writes`, the reaching definitions at each exit and observed `caller_reads`. The call's `result_location.operand` indexes the address in its IR operand list. Operand zero is reserved for the incoming memory state.
+
+The caller fixture evaluates `w.first + 2*w.second + 4*w.diff`. Recovered execution and native execution both give 49 for `(11, 3)` and 35 for `(9, 5)`. When the caller replaces `second` with 17, its store becomes the reaching definition of that member. When it replaces just byte 9, `byte_pieces` attributes that byte to the caller and the surrounding bytes to the callee. A conditional write records its defining block and the predecessor edge on which the bytes can remain unwritten. [Separate translation units and execution checks](../tests/indirect_result_matrix.py)
+
+The analysis follows exact private stack spills, constant displacements and address merges that agree. Unknown aliasing, opaque effects or analysis limits can leave a range unresolved. Field names require an unambiguous compatible layout. Byte observations alone establish neither a source aggregate type nor a complete object size. Stack-passed aggregate parameters, nontrivial C++ return conventions and arbitrary calls through function pointers remain outside this recovery.

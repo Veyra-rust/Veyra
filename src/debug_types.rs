@@ -380,7 +380,13 @@ impl Index {
         let result_lanes = ret_id.and_then(|i| self.hfa(i)).unwrap_or_default();
         let scalar_return = ret_id.and_then(|i| self.scalar(i));
         let recorded_void = chain.iter().all(|r| !r.has_type);
-        let unmapped_return = !recorded_void && scalar_return.is_none() && result_lanes.is_empty();
+        let result_storage = ret_id
+            .filter(|_| result_lanes.is_empty())
+            .and_then(|id| self.result_storage(id));
+        let unmapped_return = result_storage.is_none()
+            && !recorded_void
+            && scalar_return.is_none()
+            && result_lanes.is_empty();
         let return_type = scalar_return.or_else(|| {
             let name = if recorded_void {
                 "void".to_owned()
@@ -494,6 +500,7 @@ impl Index {
             });
         }
         Some(crate::calls::Prototype {
+            result_storage,
             formals,
             result_lanes,
             unmapped_return,

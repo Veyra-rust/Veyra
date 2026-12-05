@@ -74,6 +74,8 @@ pub struct Argument {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prototype {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_storage: Option<crate::ir::result_storage::Storage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formals: Vec<Formal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -127,7 +129,19 @@ pub struct CallMember {
     pub ssa: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResultLocation {
+    pub register: String,
+    pub instruction: u64,
+    pub operand: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Call {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tail_transfer: bool,
+    /// Index in the call expression, separate from the source argument slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_location: Option<ResultLocation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub result_members: Vec<CallMember>,
     #[serde(flatten)]
@@ -159,6 +173,7 @@ pub struct PointerLayout {
 }
 #[derive(Default)]
 pub(crate) struct Interfaces {
+    pub storage_reads: Vec<crate::ir::result_storage::CallerRead>,
     pub macho: bool,
     pub fp_caller_uses: Vec<crate::returns::CallerUse>,
     pub caller_uses: Vec<crate::returns::CallerUse>,
@@ -201,6 +216,7 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
     if signature.parameters.is_empty()
         && signature.fp_result_bits.is_none()
         && signature.result_lanes.is_empty()
+        && program.result_storage.is_none()
     {
         return None;
     }
@@ -239,6 +255,7 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
         })
         .collect();
     Some(Prototype {
+        result_storage: program.result_storage.clone(),
         formals: vec![],
         result_lanes: program.signature.result_lanes.clone(),
         unmapped_return: false,
@@ -338,6 +355,26 @@ impl Recovery<'_> {
         for i in f.blocks.iter().flat_map(|b| &b.instructions) {
             if let Some(target) = direct(&self.engine.image, i, &self.stubs)
                 && let Some(proto) = self.summary(target, depth)?
+            {
+                sites.insert(i.address, proto);
+            }
+        }
+        // Restrict tail interfaces to resolved, nonlocal branch edges into a
+        // known function body. Imports, veneers and indirect transfers stay explicit.
+        for b in &f.blocks {
+            if let Some(i) = b.instructions.last()
+                && i.mnemonic == "b"
+                && i.relocation.is_none()
+                && let Some(target) = i.target
+                && self.engine.image.starts.contains_key(&target)
+                && b.edges
+                    .iter()
+                    .any(|e| e.kind == "tail_call_candidate" && e.target == Some(target))
+                && self.engine.image.code(target).is_some_and(|(s, _)| {
+                    !self.stubs.contains(&s.index) && s.name != "__stub_helper"
+                })
+                && let Some(proto) = self.summary(target, depth)?
+                && proto.result_storage.is_some()
             {
                 sites.insert(i.address, proto);
             }
@@ -470,6 +507,19 @@ impl Recovery<'_> {
                     self.engine.components.lifter.as_ref(),
                     &interfaces,
                 )?;
+                for a in program.storage_accesses.iter().filter(|a| {
+                    a.kind == "load" && a.call_site.is_some_and(|pc| verified.contains(&pc))
+                }) {
+                    if result.storage_reads.len() >= 512 {
+                        result.caller_diagnostic =
+                            Some("result storage caller-read limit reached".into());
+                        break;
+                    }
+                    result.storage_reads.push(ir::result_storage::CallerRead {
+                        caller: entry,
+                        access: a.clone(),
+                    });
+                }
                 result
                     .fp_caller_uses
                     .extend(ir::fp_abi::caller_uses(entry, &program, &verified));
@@ -494,12 +544,16 @@ impl Recovery<'_> {
         if let Some(p) = self.known.get(&target) {
             return Ok(p.clone());
         }
-        if let Some(p) = self.declaration(target) {
-            self.known.insert(target, Some(p.clone()));
-            return Ok(Some(p));
+        let declared = self.declaration(target);
+        if declared
+            .as_ref()
+            .is_some_and(|d| d.result_storage.is_none())
+        {
+            self.known.insert(target, declared.clone());
+            return Ok(declared);
         }
         if self.remaining == 0 || self.functions == 0 || depth >= 4 || !self.active.insert(target) {
-            return Ok(None);
+            return Ok(declared);
         }
         self.functions -= 1;
         let limit = self.remaining.min(self.limit).min(2048);
@@ -519,11 +573,16 @@ impl Recovery<'_> {
                 self.engine.components.lifter.as_ref(),
                 &nested,
             )?;
-            Ok(inferred(&self.engine.image, target, &p, &self.abi))
+            if let Some(mut signature) = declared.clone() {
+                signature.result_storage = p.result_storage;
+                Ok(Some(signature))
+            } else {
+                Ok(inferred(&self.engine.image, target, &p, &self.abi))
+            }
         })();
         self.active.remove(&target);
         crate::analysis::checkpoint()?;
-        let proto = result.unwrap_or(None);
+        let proto = result.unwrap_or(declared);
         self.known.insert(target, proto.clone());
         Ok(proto)
     }
