@@ -27,6 +27,7 @@ def main():
         stage.mkdir()
         for path in [exe, ROOT / "LICENSE", ROOT / "README.md", ROOT / "THIRD_PARTY.md"]:
             shutil.copy2(path, stage)
+        shutil.copytree(ROOT / "include", stage / "include")
         shutil.copytree(ROOT / "docs", stage / "docs")
         shutil.copytree(ROOT / "licenses", stage / "licenses")
         meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"], cwd=ROOT))

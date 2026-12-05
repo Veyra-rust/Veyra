@@ -112,3 +112,17 @@ The CLI and shell stream built-in `symbols`, `sections` and `strings` rows as th
 `vra types FILE --json` reads linked DWARF type records. Each record includes its debug-info offset, underlying type reference when available, size and immediate children. Member offsets, bit fields, enum values and array bounds are retained when encoded as constants. A null dynamic attribute denotes a value the reader could not evaluate.
 
 `vra signature FILE --function NAME --json` returns the ABI-inferred register signature and the DWARF declarations whose recorded address ranges cover the selected address. Declarations include named parameters, type references, return type and the variadic marker. `vra decompile FILE --function NAME --source --json` includes the same declarations alongside the pseudocode. All three commands accept `--debug-file` for a matching linked companion. Source queries support ordinary, zlib and Zstandard-compressed DWARF sections. Expansion is limited to 128 MiB per section and 512 MiB per query.
+
+## Load a native metadata command
+
+Available on main after the v0.1.0 tag. Use `--plugin PATH` to load a trusted native extension. Repeat it for additional libraries. The extension command appears in help and in shell command completion when the image is open. Supply paths on the command line or with the shell's `open` command. Plugin paths apply to that invocation and are never read from the binary or saved project.
+
+Build the example on Linux and query any local object file. On macOS use `-dynamiclib` and a `.dylib` filename. Windows accepts a DLL exporting the same C entry point.
+
+```sh
+clang -shared -fPIC -Iinclude tests/fixtures/metadata_plugin.c -o ./metadata.so
+vra --plugin ./metadata.so help
+vra --plugin ./metadata.so image-summary ./sample --json
+```
+
+[Plugin interface](ARCHITECTURE.md#native-metadata-extensions)

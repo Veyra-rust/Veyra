@@ -28,6 +28,7 @@ pub mod frame;
 pub mod graph;
 pub mod ir;
 pub mod jump_table;
+pub mod plugin;
 pub mod project;
 pub mod render;
 pub mod shell;

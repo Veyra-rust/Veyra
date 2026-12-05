@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+from native_plugin import verify as verify_plugin
+
 folder = Path(sys.argv[1]).resolve()
 checksum, = folder.glob("*.sha256")
 digest, name = checksum.read_text().strip().split()
@@ -34,4 +36,5 @@ with tempfile.TemporaryDirectory() as temp:
     if os.name != "nt":
         asm = json.loads(subprocess.check_output([exe, "disasm", sample, "--function", "add_three", "--json"], cwd=root))
         assert asm["instructions"][-1]["flow"] == "return"
+    verify_plugin(exe, exe.parent / "include")
     print(version, info["header"]["format"], "archive smoke test passed")

@@ -21,8 +21,10 @@ fn run() -> Result<()> {
         [] => ("help", args.as_slice()),
     };
     if cmd == "help" {
-        println!("{}", cli::HELP);
-        return Ok(());
+        return cli::write_help(
+            &mut std::io::stdout().lock(),
+            o.components()?.metadata.keys().map(String::as_str),
+        );
     }
     if cmd == "version" {
         println!("vra {}", env!("CARGO_PKG_VERSION"));
@@ -38,14 +40,17 @@ fn run() -> Result<()> {
         }
         return veyra::shell::run(positionals.first().map(String::as_str), o);
     }
-    if !cli::COMMANDS.contains(&cmd) || positionals.len() != 1 {
+    let components = o.components()?;
+    if (!cli::COMMANDS.contains(&cmd) && !components.metadata.contains_key(cmd))
+        || positionals.len() != 1
+    {
         return Err("usage: vra <command> <file> [options] (see vra help)".into());
     }
     let mut e = Engine::with_input_mode(
         positionals[0].as_ref(),
         &o.load,
         o.db.as_deref(),
-        Default::default(),
+        components,
         o.input_mode,
     )?;
     cli::write_query(&mut std::io::stdout().lock(), &mut e, cmd, &o, None)?;

@@ -21,6 +21,7 @@ use std::{
 #[derive(Default)]
 struct Help {
     symbols: Vec<String>,
+    plugins: Vec<String>,
 }
 impl Helper for Help {}
 impl Hinter for Help {
@@ -44,8 +45,10 @@ impl Completer for Help {
         let result = if start == 0 {
             cli::COMMANDS
                 .iter()
+                .copied()
+                .chain(self.plugins.iter().map(String::as_str))
                 .filter(|s| s.starts_with(prefix))
-                .map(|s| mk(s))
+                .map(mk)
                 .collect()
         } else {
             self.symbols
@@ -64,7 +67,9 @@ impl Highlighter for Help {
     }
     fn highlight<'l>(&self, line: &'l str, _: usize) -> Cow<'l, str> {
         let cmd = line.split_whitespace().next().unwrap_or("");
-        if cli::COMMANDS.contains(&cmd) && std::env::var_os("NO_COLOR").is_none() {
+        if (cli::COMMANDS.contains(&cmd) || self.plugins.iter().any(|p| p == cmd))
+            && std::env::var_os("NO_COLOR").is_none()
+        {
             Cow::Owned(line.replacen(cmd, &format!("\x1b[36m{cmd}\x1b[0m"), 1))
         } else {
             Cow::Borrowed(line)
@@ -126,7 +131,7 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
             Path::new(path),
             &o.load,
             o.db.as_deref(),
-            Default::default(),
+            o.components()?,
             o.input_mode,
         )?;
         let seek = e
@@ -141,6 +146,7 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
     }
     let update = |ed: &mut Editor<Help, DefaultHistory>, e: &Engine| {
         let h = ed.helper_mut().unwrap();
+        h.plugins = e.components.metadata.keys().cloned().collect();
         h.symbols = e
             .image
             .symbols
@@ -189,9 +195,15 @@ pub fn run(initial: Option<&str>, mut defaults: Options) -> Result<()> {
             let (words, o) = cli::parse(shell_words::split(line)?, defaults.clone())?;
             let (cmd, args) = words.split_first().ok_or("missing command")?;
             o.validate_range(cmd)?;
+            if cmd != "open" && o.plugins != defaults.plugins {
+                return Err("specify --plugin when opening the image".into());
+            }
             match cmd.as_str() {
                 "quit" | "exit" => return Ok(false),
-                "help" => writeln!(w, "{}", cli::HELP)?,
+                "help" => cli::write_help(
+                    &mut w,
+                    ed.helper().unwrap().plugins.iter().map(String::as_str),
+                )?,
                 "history" => {
                     for (n, cmd) in ed.history().iter().enumerate() {
                         writeln!(w, "{}  {}", n + 1, cmd)?

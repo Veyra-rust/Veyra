@@ -53,7 +53,7 @@ The start is inclusive and the stop is exclusive. JSON includes the instruction 
 | Projects | Transactional SQLite storage, SHA-256 identity, versioned caches, annotations and saved navigation |
 | Interface | One-shot queries, JSON, interactive completion, command highlighting, history, filtering, scripts on stdin and parallel function indexing |
 
-The decompiler covers a scalar instruction subset. An unsupported operation appears as `opaque` with its assembly text and fresh machine state. Complex control flow can retain labels and transfers. For exact coverage, test results and open work, see the progress document. [Development progress](PROGRESS.md)
+The decompiler covers common scalar operations and selected x86 and AArch64 floating-point and packed arithmetic. An unsupported operation appears as `opaque` with its assembly text and fresh machine state. Complex control flow can retain labels and transfers. For exact coverage, test results and open work, see the progress document. [Development progress](PROGRESS.md)
 
 ## Developer commands
 

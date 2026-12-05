@@ -1,4 +1,6 @@
-use crate::{Result, analysis, engine::Engine, image::LoadOptions, metadata, number};
+use crate::{
+    Result, analysis, components::Components, engine::Engine, image::LoadOptions, metadata, number,
+};
 use serde_json::{Value, json};
 use std::{io::Write, path::PathBuf};
 pub const COMMANDS: &[&str] = &[
@@ -52,14 +54,28 @@ Input       --arch arm64|arm64e|arm32|thumb|x86|x86-64, --raw, --base ADDRESS, -
 Analysis    --workers N, --max-instructions N, --linear, --source, --debug-file FILE, --unoptimized
 Output      --format text|json, --json, --filter TEXT, --limit N, --min-length N
 Project     --project FILE, --cache-stats (stderr)
+Extensions  --plugin FILE (repeatable, trusted native metadata plugin)
 Shell       open FILE, seek NAME|ADDRESS, rename [ADDRESS] NAME,
             comment [ADDRESS] TEXT, set workers|budget|format VALUE, history, save, quit
 Addresses accept decimal or 0x-prefixed hexadecimal.";
+pub fn write_help<'a>(out: &mut impl Write, commands: impl Iterator<Item = &'a str>) -> Result<()> {
+    writeln!(out, "{HELP}")?;
+    let mut commands = commands.peekable();
+    if commands.peek().is_some() {
+        write!(out, "Plugins")?;
+        for command in commands {
+            write!(out, "  {command}")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
 #[derive(Clone)]
 pub struct Options {
     pub load: LoadOptions,
     pub input_mode: crate::image::InputMode,
     pub db: Option<PathBuf>,
+    pub plugins: Vec<PathBuf>,
     pub json: bool,
     pub at: Option<String>,
     pub start_address: Option<u64>,
@@ -82,6 +98,7 @@ impl Default for Options {
             load: LoadOptions::default(),
             input_mode: crate::image::InputMode::Mapped,
             db: None,
+            plugins: Vec::new(),
             json: false,
             at: None,
             start_address: None,
@@ -101,6 +118,16 @@ impl Default for Options {
     }
 }
 impl Options {
+    pub fn components(&self) -> Result<Components> {
+        let mut components = Components::default();
+        for path in &self.plugins {
+            // The caller explicitly selected this trusted, in-process native extension.
+            unsafe {
+                crate::plugin::register(&mut components, path)?;
+            }
+        }
+        Ok(components)
+    }
     pub fn has_range(&self) -> bool {
         self.start_address.is_some() || self.stop_address.is_some()
     }
@@ -170,6 +197,7 @@ pub fn parse(
             "--snapshot" => o.input_mode = crate::image::InputMode::Snapshot,
             "--arch" => o.load.arch = Some(value()?),
             "--base" => o.load.base = number(&value()?)?,
+            "--plugin" => o.plugins.push(value()?.into()),
             "--project" => o.db = Some(value()?.into()),
             "--workers" => o.workers = count(128)?,
             "--max-instructions" => o.budget = count(100000)?,
