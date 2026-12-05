@@ -129,6 +129,8 @@ The CLI and shell stream built-in `symbols`, `sections` and `strings` rows as th
 
 `vra signature FILE --function NAME --json` returns the ABI-inferred register and stack evidence and the DWARF declarations whose recorded address ranges cover the selected address. Declarations include named parameters, type references, return type and the variadic marker. `vra decompile FILE --function NAME --source --json` includes the same declarations alongside the pseudocode. All three commands accept `--debug-file` for a matching linked companion. Source queries support ordinary, zlib and Zstandard-compressed DWARF sections. Expansion is limited to 128 MiB per section and 512 MiB per query.
 
+For ARM64 and ARM64e Mach-O, `signature --json`, `ir --json` and `decompile --json` share a `return_evidence` object. Use `exits` for per-instruction SSA values and branch facts, `caller_uses` for observed widths and addresses, and `declared_type` with `declaration_provenance` for the source result. A null declaration means the source type is unknown. [Examples and coverage](MACHO-PSEUDOCODE.md#return-evidence)
+
 `inferred.stack_parameter_candidates` reports byte offsets relative to the stack pointer at function entry, observed read widths and the instruction addresses that read each range. A candidate must lie in the calling convention's stack argument area. An overlapping modeled write excludes the range. Optimization, aliasing, calling-convention uncertainty and partial instruction coverage can change which candidates appear. A read width describes the access. The original source type and argument number can remain unknown.
 
 For linked ELF split DWARF, supply the individual `.dwo` or the `.dwp` package explicitly.

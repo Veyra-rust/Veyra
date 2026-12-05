@@ -77,6 +77,8 @@ pub struct PointerLayout {
 }
 #[derive(Default)]
 pub(crate) struct Interfaces {
+    pub caller_uses: Vec<crate::returns::CallerUse>,
+    pub caller_diagnostic: Option<String>,
     pub layouts: Option<BTreeMap<usize, PointerLayout>>,
     pub declaration: Option<Prototype>,
     pub sites: BTreeMap<u64, Prototype>,
@@ -175,6 +177,7 @@ pub(crate) fn recover(
         known: BTreeMap::new(),
     };
     let mut result = analysis.interfaces(f, 0)?;
+    analysis.active.remove(&f.entry);
     let mut layouts = BTreeMap::new();
     if let Some(index) = &analysis.recorded {
         let params = result
@@ -193,6 +196,12 @@ pub(crate) fn recover(
         }
     }
     result.layouts = Some(layouts);
+    // A missing caller observation cannot determine the callee's source type.
+    // Keep the inspected function available if an unrelated caller exceeds a limit.
+    if let Err(err) = analysis.observe_callers(f.entry, &mut result) {
+        crate::analysis::checkpoint()?;
+        result.caller_diagnostic = Some(err.to_string());
+    }
     Ok(result)
 }
 
@@ -223,11 +232,71 @@ impl Recovery<'_> {
             }
         }
         Ok(Interfaces {
-            layouts: None,
             declaration: self.declaration(f.entry),
             sites,
+            ..Default::default()
         })
     }
+    fn observe_callers(&mut self, target: u64, result: &mut Interfaces) -> Result<()> {
+        let limit = self.limit.min(2048);
+        let symbol = self.engine.image.name(target).map(str::to_owned);
+        let links = self
+            .engine
+            .xrefs(Some(target), symbol.as_deref(), limit, 1)?;
+        let mut callers = BTreeMap::<u64, BTreeSet<u64>>::new();
+        for link in links.into_iter().filter(|l| l.reference.kind == "call") {
+            callers
+                .entry(link.function)
+                .or_default()
+                .insert(link.reference.from);
+        }
+        let mut remaining = 16384usize;
+        for (index, (entry, sites)) in callers.into_iter().enumerate() {
+            if remaining == 0 || index >= 128 {
+                result.caller_diagnostic = Some("direct caller analysis budget reached".into());
+                break;
+            }
+            let observed = (|| -> Result<()> {
+                let f = self.engine.function(entry, limit.min(remaining))?;
+                remaining =
+                    remaining.saturating_sub(f.blocks.iter().map(|b| b.instructions.len()).sum());
+                let verified = f
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|i| {
+                        sites.contains(&i.address)
+                            && direct(&self.engine.image, i, &self.stubs) == Some(target)
+                    })
+                    .map(|i| i.address)
+                    .collect::<BTreeSet<_>>();
+                if verified.is_empty() {
+                    return Ok(());
+                }
+                let interfaces = self.interfaces(&f, 0)?;
+                let program = ir::lift_with_calls(
+                    &f,
+                    self.abi,
+                    self.engine.components.lifter.as_ref(),
+                    &interfaces,
+                )?;
+                result.caller_uses.extend(crate::returns::caller_uses(
+                    entry,
+                    &program.blocks,
+                    &verified,
+                ));
+                Ok(())
+            })();
+            if let Err(err) = observed {
+                crate::analysis::checkpoint()?;
+                result.caller_diagnostic = Some(format!(
+                    "incomplete direct caller analysis at {entry:#x}: {err}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn summary(&mut self, target: u64, depth: usize) -> Result<Option<Prototype>> {
         if let Some(p) = self.known.get(&target) {
             return Ok(p.clone());

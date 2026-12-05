@@ -96,6 +96,8 @@ pub struct IrBlock {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Program {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_evidence: Option<crate::returns::Evidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_layouts: Option<BTreeMap<usize, crate::calls::PointerLayout>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<crate::calls::Prototype>,
@@ -985,19 +987,6 @@ pub(crate) fn lift_with_calls(
                 {
                     apply_call_interface(&mut n, proto, abi, bits);
                 }
-                if n.kind == "return"
-                    && let Some(ty) = interfaces
-                        .declaration
-                        .as_ref()
-                        .and_then(|d| d.return_type.as_ref())
-                {
-                    n.expr = if ty.bits == 0 {
-                        Expr::op("void", 0, vec![])
-                    } else {
-                        n.expr.cast(ty.bits)
-                    };
-                    n.text = Some("DWARF return type".into());
-                }
                 n.expr.walk(&mut |e| {
                     if let Term::Register(s) = &e.term {
                         registers.insert(s.clone(), e.bits);
@@ -1172,7 +1161,30 @@ pub(crate) fn lift_with_calls(
     }
     let frame = crate::frame::recover(&blocks, &f.arch);
     let signature = crate::types::signature_with_frame(&blocks, &abi, &frame);
+    let return_evidence = interfaces
+        .layouts
+        .as_ref()
+        .map(|_| crate::returns::collect(&blocks, f.entry, &frame, interfaces));
+    if let Some(ty) = interfaces
+        .declaration
+        .as_ref()
+        .and_then(|d| d.return_type.as_ref())
+    {
+        for n in blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.nodes)
+            .filter(|n| n.kind == "return")
+        {
+            n.expr = if ty.bits == 0 {
+                Expr::op("void", 0, vec![])
+            } else {
+                n.expr.clone().cast(ty.bits)
+            };
+            n.text = Some("DWARF return type".into());
+        }
+    }
     Ok(Program {
+        return_evidence,
         pointer_layouts: interfaces.layouts.clone(),
         declaration: interfaces.declaration.clone(),
         entry: f.entry,
@@ -1433,55 +1445,61 @@ pub fn optimize(p: &mut Program) {
     DeadCode.run(p);
 }
 
+pub(crate) fn zero_edges(
+    blocks: &[IrBlock],
+    entry: u64,
+) -> BTreeMap<u64, (Expr, String, Vec<u64>)> {
+    // A full-width equality on the only edge entering a return block
+    // determines that same SSA value even across the epilogue.
+    let mut incoming = BTreeMap::<u64, usize>::new();
+    let mut facts = BTreeMap::new();
+    for block in blocks {
+        for e in &block.edges {
+            if let Some(t) = e.target.filter(|_| e.local) {
+                *incoming.entry(t).or_default() += 1;
+            }
+        }
+        let Some(branch) = block.nodes.last().filter(|n| n.kind == "branch") else {
+            continue;
+        };
+        let Term::Apply(test, operands) = &branch.expr.term else {
+            continue;
+        };
+        let [value, zero] = operands.as_slice() else {
+            continue;
+        };
+        let register = matches!(value.term, Term::Value(_))
+            || matches!(&value.term, Term::Apply(op, a) if op == "trunc"
+                && matches!(a.as_slice(), [v] if matches!(v.term, Term::Value(_))));
+        if !register || zero.term != Term::Constant(0) || value.bits != zero.bits {
+            continue;
+        }
+        let edge = match test.as_str() {
+            "eq" => "taken",
+            "ne" => "fallthrough",
+            _ => continue,
+        };
+        if let Some(to) = block
+            .edges
+            .iter()
+            .find(|e| e.local && e.kind == edge)
+            .and_then(|e| e.target)
+        {
+            facts.insert(
+                to,
+                (value.clone(), branch.id.clone(), branch.sources.clone()),
+            );
+        }
+    }
+    facts.retain(|addr, _| *addr != entry && incoming.get(addr) == Some(&1));
+    facts
+}
+
 pub struct NormalizeFlow;
 impl Pass for NormalizeFlow {
     fn run(&self, p: &mut Program) {
-        // A full-width equality on the only edge entering a return block
-        // determines that same SSA value even across the epilogue.
-        let mut incoming = BTreeMap::<u64, usize>::new();
-        let mut facts = BTreeMap::new();
-        for block in &p.blocks {
-            for e in &block.edges {
-                if let Some(t) = e.target.filter(|_| e.local) {
-                    *incoming.entry(t).or_default() += 1;
-                }
-            }
-            let Some(branch) = block.nodes.last().filter(|n| n.kind == "branch") else {
-                continue;
-            };
-            let Term::Apply(test, operands) = &branch.expr.term else {
-                continue;
-            };
-            let [value, zero] = operands.as_slice() else {
-                continue;
-            };
-            if !matches!(value.term, Term::Value(_))
-                || zero.term != Term::Constant(0)
-                || value.bits != zero.bits
-            {
-                continue;
-            }
-            let edge = match test.as_str() {
-                "eq" => "taken",
-                "ne" => "fallthrough",
-                _ => continue,
-            };
-            if let Some(to) = block
-                .edges
-                .iter()
-                .find(|e| e.local && e.kind == edge)
-                .and_then(|e| e.target)
-            {
-                facts.insert(
-                    to,
-                    (value.clone(), branch.id.clone(), branch.sources.clone()),
-                );
-            }
-        }
+        let facts = zero_edges(&p.blocks, p.entry);
         for block in &mut p.blocks {
-            if block.address == p.entry || incoming.get(&block.address) != Some(&1) {
-                continue;
-            }
             if let Some((v, id, sites)) = facts.get(&block.address)
                 && let Some(ret) = block
                     .nodes

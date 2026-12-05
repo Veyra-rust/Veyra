@@ -132,3 +132,34 @@ python3 tests/macho_matrix.py --vra target/release/vra --cc /usr/bin/clang --cor
 ```
 
 The field matrix compiles ARM64 and ARM64e dylibs at `-O0` and `-O2` and retains the objects for `dsymutil`. It compiles and executes the rendered expressions on the host with and without the dSYM in both decompiler views. The harness supplies machine-width types and stack storage, and checks complete buffers after writes. [C fixture](../tests/fixtures/fields.c) · [Executable renderer tests](../tests/field_matrix.py)
+
+## Return evidence
+
+The optimized arm64 and arm64e fixtures each contain two setters with the same eight bytes. One is declared `void`, the other returns its pointer parameter. Both store `w1` through `x0` and execute `ret`. Without the dSYM both now end with the same observation.
+
+```c
+return_control(); /* x0 = x0_in; source return type unknown */
+```
+
+A matching dSYM gives the first setter `return;` and the second `return p;`. All three JSON commands retain the 64-bit `x0_in` machine expression in both cases. An unoptimized build can contain extra spills and reloads. If an intervening write could alias a saved value, the register expression keeps its load.
+
+```sh
+vra signature returns.dylib --function write_b --json | jq .return_evidence
+vra decompile returns.dylib --function write_b --debug-file returns.dylib.dSYM/Contents/Resources/DWARF/returns.dylib
+vra ir returns.dylib --function arithmetic
+```
+
+Each exit records the return instruction, its IR node, the full-width SSA `register_value`, and a resolved `value`. `definition_instructions` identifies the instructions used to derive the expression. An untouched register has no local defining instruction. `observed_bits` gives the machine expression width, or the operand width of a zero extension. A declared return type and its DWARF provenance are separate fields. A bounded trace retains the outstanding SSA reference and sets `trace_complete` to false if it reaches its limit.
+
+In the CoreVideo regression, the null arm contains the following pseudocode.
+
+```c
+require_authentication("retab", ptrauth_auth_ib(x30_i1b178d07c_0, sp_in));
+return 0; /* branch establishes x0 = 0; source return type unknown */
+```
+
+The exit record identifies the helper call, the SSA expression it produces, and the full-width zero test. The other arm ends in an authenticated indirect transfer and has no local return record. A zero test of `w0` constrains only its low 32 bits. Its `condition` records that width and leaves the full `x0` expression available.
+
+`caller_uses` records positive observations in indexed direct callers. Each entry gives the caller entry, call address, consuming instruction, width and use kind. An arithmetic operand, a recovered argument of a subsequent call, and forwarding through a caller's DWARF-declared result have distinct use kinds. An undeclared caller that simply returns control or overwrites the register contributes no observation. An empty list leaves the source return type open. Indirect callers, unresolved call arguments and code outside the analysis budget can supply no evidence here.
+
+The macOS compiler matrix compares both setter bodies byte for byte, checks caller widths against disassembly, and reopens the same SQLite project with and without its matching dSYM at both optimization levels.

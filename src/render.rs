@@ -14,6 +14,8 @@ pub struct Line {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pseudocode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_evidence: Option<crate::returns::Evidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_frame: Vec<FrameOmission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -104,6 +106,7 @@ fn target(e: &Edge) -> String {
     )
 }
 struct Writer<'a> {
+    exits: BTreeMap<&'a str, &'a crate::returns::Exit>,
     compact_return: bool,
     addresses: address::Addresses<'a>,
     lines: Vec<Line>,
@@ -339,6 +342,56 @@ impl<'nodes> Writer<'nodes> {
             ir: ids.into_iter().collect(),
         });
     }
+    fn return_statement<'a>(&self, n: &'a Node, from: &mut Vec<&'a Node>) -> String
+    where
+        'nodes: 'a,
+    {
+        use crate::returns::Origin;
+        if matches!(&n.expr.term, Term::Apply(op, _) if op == "void") {
+            return "return;".into();
+        }
+        let typed = n.text.as_deref() == Some("DWARF return type");
+        let exit = self.exits.get(n.id.as_str()).copied().filter(
+            |_| !matches!(&n.expr.term, Term::Apply(op, _) if op == "abi_return_candidates"),
+        );
+        let value = match exit {
+            Some(e)
+                if e.origin == Origin::BranchCondition
+                    || (typed && e.condition.as_ref().is_some_and(|c| c.bits >= n.expr.bits)) =>
+            {
+                "0".into()
+            }
+            Some(e) if e.origin == Origin::UnchangedInput && n.expr.bits == e.value.bits => {
+                self.expr(&e.value, from)
+            }
+            _ => self.expr(&n.expr, from),
+        };
+        if typed {
+            return format!("return {value};");
+        }
+        let mut statement = match exit.map(|e| e.origin) {
+            Some(Origin::UnchangedInput | Origin::Unknown) => {
+                format!("return_control(); /* x0 = {value}; source return type unknown */")
+            }
+            Some(Origin::BranchCondition) => format!(
+                "return {value}; /* branch establishes x0 = {value}; source return type unknown */"
+            ),
+            Some(Origin::ForwardedCallResult) => format!(
+                "return {value}; /* forwarded call result in x0; source return type unknown */"
+            ),
+            Some(Origin::Computed) => {
+                format!("return {value}; /* computed x0; source return type unknown */")
+            }
+            None => format!("return {value}; /* inferred return register */"),
+        };
+        if exit
+            .and_then(|e| e.condition.as_ref())
+            .is_some_and(|c| c.bits == 32)
+        {
+            statement.push_str(" /* branch establishes w0 = 0 */");
+        }
+        statement
+    }
     fn body(&mut self, nodes: &[Node], indent: usize) {
         let mut nodes = nodes.iter().peekable();
         while let Some(n) = nodes.next() {
@@ -362,13 +415,11 @@ impl<'nodes> Writer<'nodes> {
                         &after,
                     )
                 }
-                "return" if matches!(&n.expr.term,Term::Apply(op,_) if op=="void") => {
-                    self.line(indent, "return;".into(), &[n])
+                "return" => {
+                    let mut from = vec![n];
+                    let statement = self.return_statement(n, &mut from);
+                    self.line(indent, statement, &from);
                 }
-                "return" if n.text.as_deref() == Some("DWARF return type") => {
-                    self.emit(indent, n, "return ", ";")
-                }
-                "return" => self.emit(indent, n, "return ", "; /* inferred return register */"),
                 "store" | "read" => self.emit(indent, n, "", ";"),
                 "opaque_if" | "call_if" => {
                     if let Term::Apply(_, inputs) = &n.expr.term {
@@ -485,14 +536,10 @@ impl<'nodes> Writer<'nodes> {
                     if self.compact_return && nodes.peek().is_some_and(|ret| ret.kind == "return") {
                         let ret = nodes.next().unwrap();
                         from.push(ret);
-                        let result = if matches!(&ret.expr.term,Term::Apply(op,_) if op=="void") {
-                            String::new()
-                        } else {
-                            format!(" {}", self.expr(&ret.expr, &mut from))
-                        };
+                        let statement = self.return_statement(ret, &mut from);
                         self.line(
                             indent,
-                            format!("return{result}; /* {mnemonic} requires {auth} */"),
+                            format!("{statement} /* {mnemonic} requires {auth} */"),
                             &from,
                         );
                     } else {
@@ -854,6 +901,12 @@ impl CLike {
             ("unknown", args.join(", "), p.convention.as_str())
         };
         let mut w = Writer {
+            exits: p
+                .return_evidence
+                .iter()
+                .flat_map(|r| &r.exits)
+                .map(|e| (e.ir.as_str(), e))
+                .collect(),
             addresses: address::Addresses::new(p),
             compact_return: early && p.blocks.len() == 1,
             lines: vec![],
@@ -865,9 +918,37 @@ impl CLike {
             narrow_values,
             used_results,
         };
+        let return_note = if p
+            .return_evidence
+            .as_ref()
+            .is_some_and(|r| r.declared_type.is_none())
+        {
+            ", source return type unknown"
+        } else {
+            ""
+        };
+        let widths = p
+            .return_evidence
+            .iter()
+            .flat_map(|e| &e.caller_uses)
+            .map(|u| u.observed_bits)
+            .collect::<BTreeSet<_>>();
+        let caller_note = if widths.is_empty() {
+            String::new()
+        } else {
+            let widths = widths
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join("/");
+            format!(", {widths}-bit caller use of x0")
+        };
         w.line(
             0,
-            format!("{result_ty} {}({args}) {{ /* {source} */", ident(name)),
+            format!(
+                "{result_ty} {}({args}) {{ /* {source}{return_note}{caller_note} */",
+                ident(name)
+            ),
             &[],
         );
         for (name, (bits, off)) in declarations {
@@ -1125,7 +1206,20 @@ impl CLike {
             .keys()
             .map(|id| (id.clone(), Vec::new()))
             .collect::<BTreeMap<_, _>>();
-        for (i, l) in w.lines.iter().enumerate() {
+        for (i, l) in w.lines.iter_mut().enumerate() {
+            if let Some(proof) =
+                l.ir.iter()
+                    .find_map(|id| w.exits.get(id.as_str())?.condition.as_ref())
+            {
+                if !l.ir.contains(&proof.ir) {
+                    l.ir.push(proof.ir.clone());
+                    l.ir.sort();
+                }
+                if !l.instructions.contains(&proof.instruction) {
+                    l.instructions.push(proof.instruction);
+                    l.instructions.sort_unstable();
+                }
+            }
             for a in &l.instructions {
                 assembly_to_lines.entry(*a).or_default().push(i + 1)
             }
@@ -1141,6 +1235,7 @@ impl CLike {
             ));
         }
         Pseudocode {
+            return_evidence: p.return_evidence.clone(),
             omitted_frame: vec![],
             folded_argument_copies: vec![],
             lines: w.lines,

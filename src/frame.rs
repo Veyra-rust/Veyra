@@ -165,3 +165,50 @@ pub(crate) fn private_leaf(p: &crate::ir::Program) -> bool {
         safe
     })
 }
+
+/// Recover an exact private spill through its memory SSA token. Unknown or
+/// overlapping writes, calls and joins end the proof.
+pub(crate) fn stored_value<'a>(
+    load: &Expr,
+    defs: &BTreeMap<&str, &'a crate::ir::Node>,
+    offsets: &BTreeMap<String, Offset>,
+) -> Option<(&'a Expr, &'a crate::ir::Node)> {
+    let Term::Apply(op, a) = &load.term else {
+        return None;
+    };
+    if op != "load" || offsets.is_empty() {
+        return None;
+    }
+    let Offset::Known(off) = affine(&a[1], offsets, "sp_in") else {
+        return None;
+    };
+    if off >= 0 {
+        return None;
+    }
+    let mut token = &a[0];
+    for _ in 0..32 {
+        let Term::Value(v) = &token.term else {
+            return None;
+        };
+        let &n = defs.get(v.as_str())?;
+        let Term::Apply(op, a) = &n.expr.term else {
+            return None;
+        };
+        if op != "store" {
+            return None;
+        }
+        let Offset::Known(dst) = affine(&a[1], offsets, "sp_in") else {
+            return None;
+        };
+        if off == dst && load.bits == a[2].bits {
+            return Some((&a[2], n));
+        }
+        if i128::from(off) < i128::from(dst) + i128::from(a[2].bits.div_ceil(8))
+            && i128::from(dst) < i128::from(off) + i128::from(load.bits.div_ceil(8))
+        {
+            return None;
+        }
+        token = &a[0];
+    }
+    None
+}

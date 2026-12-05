@@ -80,7 +80,9 @@ def check_functions(lib):
 def check(vra, cc, folder, image, debug, raw):
     options = ["--debug-file", debug] if debug else []
     options += ["--unoptimized"] if raw else []
-    source = ['#include <stdint.h>', f'#include "{FIXTURE}"',
+    # The stripped setter's return carries no source value. This host shim only
+    # lets its caller regain control to inspect the bytes it wrote.
+    source = ['#include <stdint.h>', '#define return_control() return 0', f'#include "{FIXTURE}"',
               '_Static_assert(sizeof(Pixel)==8 && __builtin_offsetof(Pixel,width)==4,"fixture layout");',
               'typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;',
               'typedef int8_t i8; typedef int16_t i16; typedef int32_t i32; typedef int64_t i64;',

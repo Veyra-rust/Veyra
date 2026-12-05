@@ -313,6 +313,9 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                 Ok(p) => {
                     let mut result =
                         json!({"address":a,"recorded":recorded,"inferred":p.signature});
+                    if let Some(r) = p.return_evidence {
+                        result["return_evidence"] = json!(r);
+                    }
                     if let Some(d) = p.declaration {
                         result["declaration"] = json!(d);
                     }
@@ -794,6 +797,56 @@ pub fn print(w: &mut impl Write, cmd: &str, mut v: Value, o: &Options) -> Result
                     edge.get("target_expression")
                         .map(ir_expr)
                         .unwrap_or_else(|| cell("address", &edge["target"]))
+                )?;
+            }
+        }
+        if let Some(evidence) = v.get("return_evidence") {
+            let ty = evidence["declared_type"]["name"]
+                .as_str()
+                .unwrap_or("unknown");
+            writeln!(
+                w,
+                "source return type {ty} {}",
+                evidence["declaration_provenance"].as_str().unwrap_or("")
+            )?;
+            for exit in evidence["exits"].as_array().into_iter().flatten() {
+                writeln!(
+                    w,
+                    "  return at {:#x}: x0 = {} ({})",
+                    exit["instruction"].as_u64().unwrap_or_default(),
+                    ir_expr(&exit["value"]),
+                    cell("", &exit["origin"])
+                )?;
+                if let Some(condition) = exit.get("condition") {
+                    writeln!(
+                        w,
+                        "    {}-bit zero test at {:#x}",
+                        condition["bits"],
+                        condition["instruction"].as_u64().unwrap_or_default()
+                    )?;
+                }
+                let defs = exit["definition_instructions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_u64)
+                    .map(|pc| format!("{pc:#x}"))
+                    .collect::<Vec<_>>();
+                if !defs.is_empty() {
+                    writeln!(w, "    defined at {}", defs.join(", "))?;
+                }
+            }
+            if let Some(d) = evidence["caller_diagnostic"].as_str() {
+                writeln!(w, "  {d}")?;
+            }
+            for observed in evidence["caller_uses"].as_array().into_iter().flatten() {
+                writeln!(
+                    w,
+                    "  caller {:#x}: call {:#x}, {}-bit use at {:#x}",
+                    observed["caller"].as_u64().unwrap_or_default(),
+                    observed["call_instruction"].as_u64().unwrap_or_default(),
+                    observed["observed_bits"],
+                    observed["use_instruction"].as_u64().unwrap_or_default()
                 )?;
             }
         }

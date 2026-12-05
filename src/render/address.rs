@@ -90,49 +90,6 @@ impl<'a> Addresses<'a> {
         }
     }
 
-    // Walk backwards through the load's actual memory SSA token. An unknown
-    // address, call, join or partially overlapping store ends the proof.
-    fn stored<'n>(&self, load: &Expr, defs: &Definitions<'n>) -> Option<(&'n Expr, &'n Node)> {
-        let Term::Apply(op, a) = &load.term else {
-            return None;
-        };
-        if op != "load" || self.offsets.is_empty() {
-            return None;
-        }
-        let Offset::Known(off) = frame::affine(&a[1], &self.offsets, "sp_in") else {
-            return None;
-        };
-        if off >= 0 {
-            return None;
-        }
-        let mut token = &a[0];
-        for _ in 0..32 {
-            let Term::Value(v) = &token.term else {
-                return None;
-            };
-            let &n = defs.get(v.as_str())?;
-            let Term::Apply(op, a) = &n.expr.term else {
-                return None;
-            };
-            if op != "store" {
-                return None;
-            }
-            let Offset::Known(dst) = frame::affine(&a[1], &self.offsets, "sp_in") else {
-                return None;
-            };
-            if off == dst && load.bits == a[2].bits {
-                return Some((&a[2], n));
-            }
-            if i128::from(off) < i128::from(dst) + i128::from(a[2].bits.div_ceil(8))
-                && i128::from(dst) < i128::from(off) + i128::from(load.bits.div_ceil(8))
-            {
-                return None;
-            }
-            token = &a[0];
-        }
-        None
-    }
-
     fn resolve<'n>(
         &self,
         e: &Expr,
@@ -168,7 +125,7 @@ impl<'a> Addresses<'a> {
                 Some(addr)
             }
             Term::Apply(op, _) if op == "load" => {
-                let (stored, n) = self.stored(e, defs)?;
+                let (stored, n) = frame::stored_value(e, defs, &self.offsets)?;
                 trace.push(n);
                 self.resolve(stored, defs, trace, depth - 1)
             }
@@ -357,7 +314,7 @@ impl<'nodes> Writer<'nodes> {
         if bits != load.bits {
             return None;
         }
-        let (stored, store) = self.addresses.stored(load, &self.defs)?;
+        let (stored, store) = frame::stored_value(load, &self.defs, &self.addresses.offsets)?;
         let input = match &stored.term {
             Term::Apply(op, a) if op == "trunc" => &a[0].term,
             other => other,

@@ -18,7 +18,7 @@ const GRAPH: &str = if cfg!(feature = "legacy-capstone") {
 } else {
     "cfg-13-opstone"
 };
-const IR: &str = "ir-11";
+const IR: &str = "ir-12";
 const INDEX: &str = "index-6";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Found {
@@ -271,6 +271,15 @@ impl Engine {
             Default::default()
         };
         let mut p = ir::lift_with_calls(f, abi, self.components.lifter.as_ref(), &interfaces)?;
+        if let Some(evidence) = &mut p.return_evidence
+            && let Some(source) = &mut evidence.declaration_provenance
+        {
+            source.push_str(if debug.is_some() {
+                " (matched debug companion)"
+            } else {
+                " (embedded DWARF)"
+            });
+        }
         if opt {
             for pass in &self.components.passes {
                 pass.run(&mut p)

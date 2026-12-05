@@ -354,6 +354,9 @@ def call_edges(vra, cc, root):
     p = query(vra, "ir", obj, "--function", "_check_low")
     # _offset can return 0x100000000. A low-word zero check cannot prove that x0 is zero.
     from call_matrix import evaluate
+    low, = [e for e in p["return_evidence"]["exits"] if e.get("condition")]
+    assert low["condition"]["bits"] == 32 and low["condition"]["equals"] == 0
+    assert low["origin"] == "forwarded_call_result" and low["value"]["op"] == "value"
     assert evaluate(p, [0xffffffff], {}) == ([("offset", [0xffffffff])], 0x100000000)
 
 
@@ -388,6 +391,14 @@ def corevideo(vra, path):
     assert zero["expr"] == {"op": "constant", "args": 0, "bits": 64}
     assert set(zero["sources"]) == {cbz["address"], ret["address"]}
     view = query(vra, "decompile", path, *opts)
+    evidence = view["return_evidence"]
+    assert evidence == ir["return_evidence"] == query(vra, "signature", path, *opts)["return_evidence"]
+    assert evidence["declared_type"] is None and evidence["declaration_provenance"] is None
+    exit, = evidence["exits"]
+    assert exit["instruction"] == ret["address"] and exit["origin"] == "branch_condition"
+    assert exit["value"] == zero["expr"] and exit["register_value"]["args"] == proto["result_ssa"]
+    assert exit["condition"]["instruction"] == cbz["address"] and exit["condition"]["bits"] == 64
+    assert exit["definition_instructions"] == [bl["address"]]
     lines = view["lines"]
     access, = [i for i in instructions if i["mnemonic"] == "ldr" and "#0x78" in i["arguments"]]
     stride, = [i for i in instructions if i["mnemonic"] == "mov" and "#0x110" in i["arguments"]]
