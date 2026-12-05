@@ -274,7 +274,7 @@ fn copies(a: &Analysis<'_>, memory: &str, object: &Address, length: u64) -> Vec<
 // Record the machine definitions of the carrier before IR simplification can
 // remove register moves. A spill reload includes its store only when memory SSA
 // proves where the entire pointer came from.
-fn address_sites(
+pub(super) fn address_sites(
     a: &Analysis<'_>,
     expr: &Expr,
     sites: &mut BTreeMap<String, Site>,
@@ -322,6 +322,7 @@ fn invocation(
     input: &BTreeMap<String, Carrier>,
 ) -> Option<Invocation> {
     let call = n.call.as_ref()?;
+    let callee = call.prototype.target?;
     let Term::Apply(_, ops) = &n.expr.term else {
         return None;
     };
@@ -387,7 +388,7 @@ fn invocation(
     }
     (!arguments.is_empty()).then(|| Invocation {
         caller: entry,
-        callee: call.prototype.target,
+        callee,
         site: Site::from(n),
         arguments,
         result_object: call

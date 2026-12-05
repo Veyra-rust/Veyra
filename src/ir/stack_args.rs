@@ -198,6 +198,7 @@ fn transfer(
     locals: &[(i64, u64)],
 ) -> Option<Transfer> {
     let call = n.call.as_ref()?;
+    let callee = call.prototype.target?;
     let Term::Apply(_, operands) = &n.expr.term else {
         return None;
     };
@@ -252,7 +253,7 @@ fn transfer(
         source_arity: declaration_arity(&call.prototype),
         unconsumed_candidates,
         caller,
-        callee: call.prototype.target,
+        callee,
         instruction: n.sources[0],
         ir: n.id.clone(),
         call_sp,

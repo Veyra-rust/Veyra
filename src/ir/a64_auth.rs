@@ -27,12 +27,33 @@ fn register(name: &str) -> Expr {
 }
 
 pub(crate) fn target(i: &Instruction, arch: &str) -> Option<Expr> {
-    if !arch.starts_with("arm64") {
+    if !arch.starts_with("arm64")
+        || !matches!(i.mnemonic.as_str(), "braa" | "braaz" | "brab" | "brabz")
+    {
         return None;
     }
+    authenticated_target(i)
+}
+
+pub(crate) fn call_target(i: &Instruction, arch: &str) -> Option<Expr> {
+    if !arch.starts_with("arm64") || i.target.is_some() || i.relocation.is_some() || i.modified {
+        return None;
+    }
+    match i.mnemonic.as_str() {
+        "blr" => {
+            let [p] = i.operands.as_slice() else {
+                return None;
+            };
+            Some(register(xreg(p)?))
+        }
+        "blraa" | "blraaz" | "blrab" | "blrabz" => authenticated_target(i),
+        _ => None,
+    }
+}
+fn authenticated_target(i: &Instruction) -> Option<Expr> {
     let key = match i.mnemonic.as_str() {
-        "braa" | "braaz" => "ptrauth_auth_ia",
-        "brab" | "brabz" => "ptrauth_auth_ib",
+        "braa" | "braaz" | "blraa" | "blraaz" => "ptrauth_auth_ia",
+        "brab" | "brabz" | "blrab" | "blrabz" => "ptrauth_auth_ib",
         _ => return None,
     };
     let (pointer, modifier) = match i.operands.as_slice() {

@@ -1,6 +1,7 @@
 //! Bit-vector expressions and effect-aware, register/memory SSA.
 pub(crate) mod a64_auth;
 mod a64_memory;
+pub(crate) mod callbacks;
 pub(crate) mod fp_abi;
 pub mod object_args;
 mod predication;
@@ -658,7 +659,11 @@ fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
             return Some(vec![n]);
         }
         Flow::Call => {
-            let mut n = raw_node(i, 0, "call", None, Expr::unknown("ABI call effects", 0));
+            let expr = a64_auth::call_target(i, c.arch).map_or_else(
+                || Expr::unknown("ABI call effects", 0),
+                |target| Expr::op("indirect_call", 0, vec![target]),
+            );
+            let mut n = raw_node(i, 0, "call", None, expr);
             n.text = Some(i.relocation.clone().unwrap_or_else(|| {
                 i.target
                     .map_or_else(|| i.arguments.clone(), |a| format!("sub_{a:x}"))
@@ -969,6 +974,7 @@ fn apply_call_interface(
     abi: Abi,
     bits: u16,
     tail_transfer: bool,
+    callback: Option<&crate::calls::CallbackOrigin>,
 ) {
     n.kind = "call".into();
     let mut operands = vec![Expr::reg("memory", 0)];
@@ -1019,6 +1025,20 @@ fn apply_call_interface(
             operand: index,
         }
     });
+    let indirect_target = callback.and_then(|origin| {
+        let Term::Apply(op, parts) = &n.expr.term else {
+            return None;
+        };
+        if op != "indirect_call" {
+            return None;
+        }
+        let operand = operands.len();
+        operands.push(parts.first()?.clone());
+        Some(crate::calls::IndirectTarget {
+            operand,
+            origin: origin.clone(),
+        })
+    });
     n.expr = Expr::op("call", 0, operands);
     let has_result = proto
         .result_storage
@@ -1033,6 +1053,7 @@ fn apply_call_interface(
         abi.ret
     };
     n.call = Some(crate::calls::Call {
+        indirect_target,
         stack_pointer: None,
         result_location,
         tail_transfer,
@@ -1097,7 +1118,14 @@ pub(crate) fn lift_with_calls(
                 if (tail || n.kind == "call")
                     && let Some(proto) = interfaces.sites.get(&i.address)
                 {
-                    apply_call_interface(&mut n, proto, abi, bits, tail);
+                    apply_call_interface(
+                        &mut n,
+                        proto,
+                        abi,
+                        bits,
+                        tail,
+                        interfaces.callback_origins.get(&i.address),
+                    );
                     for lane in &proto.result_lanes {
                         registers.insert(lane.register.clone(), 128);
                     }
@@ -1344,11 +1372,17 @@ pub(crate) fn lift_with_calls(
                         })
                         .collect();
                     let before = Expr::op("machine_state", 0, inputs);
-                    n.expr = if matches!(n.kind.as_str(), "opaque_if" | "call_if") {
-                        Expr::op("guarded_effect", 0, vec![n.expr.clone(), before])
+                    if let Term::Apply(op, parts) = &mut n.expr.term
+                        && op == "indirect_call"
+                    {
+                        parts.push(before);
                     } else {
-                        before
-                    };
+                        n.expr = if matches!(n.kind.as_str(), "opaque_if" | "call_if") {
+                            Expr::op("guarded_effect", 0, vec![n.expr.clone(), before])
+                        } else {
+                            before
+                        };
+                    }
                 }
                 for r in registers.keys() {
                     if !output(n, r, &abi) {

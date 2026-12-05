@@ -74,6 +74,8 @@ pub struct Argument {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prototype {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callback_parameters: Vec<CallbackParameter>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub variadic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,7 +97,7 @@ pub struct Prototype {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_order_unknown: bool,
     pub name: String,
-    pub target: u64,
+    pub target: Option<u64>,
     pub provenance: String,
     pub parameters: Vec<Argument>,
     /// None means unknown. A recorded void has zero bits.
@@ -144,7 +146,36 @@ pub struct ResultLocation {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallbackParameter {
+    pub position: usize,
+    pub entry_register: String,
+    pub pointer_die: usize,
+    pub subroutine_die: usize,
+    pub signature: Prototype,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallbackOrigin {
+    pub instruction: u64,
+    pub mnemonic: String,
+    pub parameter_position: usize,
+    pub entry_register: String,
+    pub subroutine_die: usize,
+    pub definitions: Vec<ir::stack_args::Site>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IndirectTarget {
+    /// Index of the target expression, separate from the source arguments.
+    pub operand: usize,
+    #[serde(flatten)]
+    pub origin: CallbackOrigin,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Call {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indirect_target: Option<IndirectTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_pointer: Option<ir::Expr>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -183,6 +214,7 @@ pub struct PointerLayout {
 }
 #[derive(Default)]
 pub(crate) struct Interfaces {
+    pub callback_origins: BTreeMap<u64, CallbackOrigin>,
     pub object_callers: Vec<ir::object_args::Invocation>,
     pub stack_callers: Vec<ir::stack_args::Transfer>,
     pub storage_reads: Vec<crate::ir::result_storage::CallerRead>,
@@ -282,6 +314,7 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
         })
         .collect();
     Some(Prototype {
+        callback_parameters: Vec::new(),
         variadic: false,
         unnamed_stack_start: None,
         object_parameters: program.object_parameters.clone(),
@@ -295,7 +328,7 @@ fn inferred(image: &Image, target: u64, program: &ir::Program, abi: &Abi) -> Opt
         name: image
             .name(target)
             .map_or_else(|| format!("sub_{target:x}"), str::to_owned),
-        target,
+        target: Some(target),
         parameters,
         return_type: None,
         complete: false,
@@ -416,6 +449,23 @@ impl Recovery<'_> {
             sites,
             ..Default::default()
         };
+        if interfaces
+            .declaration
+            .as_ref()
+            .is_some_and(|d| !d.callback_parameters.is_empty())
+            && f.blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .any(|i| ir::a64_auth::call_target(i, &f.arch).is_some())
+        {
+            let probe = ir::lift_with_calls(
+                f,
+                self.abi,
+                self.engine.components.lifter.as_ref(),
+                &interfaces,
+            )?;
+            ir::callbacks::bind(f, &probe, &mut interfaces);
+        }
         // A callee containing only register shuffles gives no scalar width.
         // Sample this caller's actual post-call consumers before summarizing
         // the inputs that reach each consumed lane in the target.

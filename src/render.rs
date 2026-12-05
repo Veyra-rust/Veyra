@@ -201,6 +201,12 @@ impl<'nodes> Writer<'nodes> {
             src.extend(n.sources.iter().copied());
             ids.insert(n.id.clone());
             ids.extend(n.origins.iter().cloned());
+            if let Some(target) = n.call.as_ref().and_then(|c| c.indirect_target.as_ref()) {
+                for site in &target.origin.definitions {
+                    src.insert(site.instruction);
+                    ids.insert(site.ir.clone());
+                }
+            }
             if let Some(call) = self.object_calls.get(n.id.as_str()) {
                 for arg in &call.arguments {
                     for site in arg
@@ -739,7 +745,9 @@ impl<'nodes> Writer<'nodes> {
                     let end = call
                         .result_location
                         .as_ref()
-                        .map_or(operands.len(), |l| l.operand);
+                        .map(|l| l.operand)
+                        .or_else(|| call.indirect_target.as_ref().map(|t| t.operand))
+                        .unwrap_or(operands.len());
                     for (pos, arg) in operands[1..end].iter().enumerate() {
                         let mut value = self.expr(arg, &mut from);
                         arg.walk(&mut |v| {
@@ -1016,11 +1024,18 @@ impl<'nodes> Writer<'nodes> {
                             }
                         }
                     }
+                    let mut callee = ident(&proto.name);
+                    if let Some(target) = &call.indirect_target
+                        && let Term::Apply(auth, parts) = &operands[target.operand].term
+                        && matches!(auth.as_str(), "ptrauth_auth_ia" | "ptrauth_auth_ib")
+                    {
+                        let modifier = self.expr(&parts[1], &mut from);
+                        callee = format!("{auth}({callee}, {modifier})");
+                    }
                     self.line(
                         indent,
                         format!(
-                            "{result}{}({});{evidence}{forwarded}",
-                            ident(&proto.name),
+                            "{result}{callee}({});{evidence}{forwarded}",
                             args.join(", ")
                         ) + &storage_name
                             .as_ref()
@@ -1030,6 +1045,18 @@ impl<'nodes> Writer<'nodes> {
                     );
                 }
                 "call" => {
+                    if let Term::Apply(op, operands) = &n.expr.term
+                        && op == "indirect_call"
+                    {
+                        let mut from = vec![n];
+                        let target = self.expr(&operands[0], &mut from);
+                        self.line(
+                            indent,
+                            format!("state after_{} = call_unknown_signature({target});", n.id),
+                            &from,
+                        );
+                        continue;
+                    }
                     let t = n.text.as_deref().unwrap_or("");
                     let name = t
                         .strip_prefix("sub_")
@@ -1432,10 +1459,9 @@ impl CLike {
                 } else {
                     format!(" /* {} ABI mapping */", f.mapping)
                 };
-                args.push(format!(
-                    "{} {name}{note}",
-                    f.type_name.as_deref().unwrap_or("unknown")
-                ));
+                let ty = f.type_name.as_deref().unwrap_or("unknown");
+                let formal = crate::debug_types::declarator(ty, &name);
+                args.push(format!("{formal}{note}"));
             }
             if d.variadic {
                 args.push("...".into());

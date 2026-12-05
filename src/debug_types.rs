@@ -28,6 +28,22 @@ struct Record {
     children: Vec<usize>,
 }
 
+/// Insert a name or outer qualifier into an abstract function-pointer declarator.
+/// Ordinary scalar and typedef spellings take the token at the end.
+pub(crate) fn declarator(ty: &str, token: &str) -> String {
+    if let Some((ret, rest)) = ty.split_once("(*")
+        && let Some((qualifiers, params)) = rest.split_once(')')
+    {
+        let space = if qualifiers.ends_with(char::is_alphanumeric) {
+            " "
+        } else {
+            ""
+        };
+        return format!("{ret}(*{qualifiers}{space}{token}){params}");
+    }
+    format!("{ty} {token}")
+}
+
 fn ref_offset(
     unit: Unit<'_, '_>,
     value: Option<AttributeValue<dwarf::Reader<'_>>>,
@@ -225,6 +241,16 @@ impl Index {
         {
             attributes.insert("passing_convention", json!("by_reference"));
         }
+        if kind == "subroutine_type" {
+            if let Some(cc) = e.attr_value(DW_AT_calling_convention)
+                && cc != AttributeValue::CallingConvention(DW_CC_normal)
+            {
+                attributes.insert("nonstandard_calling_convention", json!(true));
+            }
+            if let Some(AttributeValue::Flag(yes)) = e.attr_value(DW_AT_prototyped) {
+                attributes.insert("prototyped", json!(yes));
+            }
+        }
         let ty = e.attr_value(DW_AT_type);
         if let Some(AttributeValue::DebugTypesRef(sig)) = &ty {
             attributes.insert("type_signature", json!(sig.0));
@@ -265,6 +291,11 @@ impl Index {
     }
 
     fn type_name(&self, id: usize, depth: usize) -> Option<String> {
+        self.type_spelling(id, depth, &mut 128)
+    }
+
+    fn type_spelling(&self, id: usize, depth: usize, budget: &mut usize) -> Option<String> {
+        *budget = budget.checked_sub(1)?;
         let r = self.records.get(&id)?;
         if let Some(n) = &r.name {
             return Some(n.clone());
@@ -272,20 +303,48 @@ impl Index {
         if depth >= 24 {
             return None;
         }
+        if let Some(sub) = self.callback_type(id) {
+            let result = match sub.type_offset {
+                Some(id) => self.type_spelling(id, depth + 1, budget)?,
+                None if !sub.has_type => "void".into(),
+                None => return None,
+            };
+            if result.contains("(*") {
+                return None; // Nested anonymous return declarators need a full C type printer.
+            }
+            let (formals, variadic) = self.formals(&[sub]);
+            let mut args = Vec::new();
+            for formal in formals {
+                let id = self
+                    .lineage(formal.offset)
+                    .iter()
+                    .find_map(|f| f.type_offset)?;
+                args.push(self.type_spelling(id, depth + 1, budget)?);
+            }
+            if variadic {
+                args.push("...".into());
+            } else if args.is_empty()
+                && sub.attributes.get("prototyped") == Some(&Value::Bool(true))
+            {
+                args.push("void".into());
+            }
+            return Some(format!("{result} (*)({})", args.join(", ")));
+        }
         let base = match r.type_offset {
-            Some(id) => self.type_name(id, depth + 1)?,
+            Some(id) => self.type_spelling(id, depth + 1, budget)?,
             None if r.kind == "pointer_type" => "void".into(),
             None => return None,
         };
-        Some(match r.kind {
-            "pointer_type" => format!("{base} *"),
-            "reference_type" => format!("{base} &"),
-            "rvalue_reference_type" => format!("{base} &&"),
-            "const_type" => format!("{base} const"),
-            "volatile_type" => format!("{base} volatile"),
-            "restrict_type" => format!("{base} restrict"),
+        let operator = match r.kind {
+            "pointer_type" => "*",
+            "reference_type" => "&",
+            "rvalue_reference_type" => "&&",
+            "const_type" => "const",
+            "volatile_type" => "volatile",
+            "restrict_type" => "restrict",
             _ => return None,
-        })
+        };
+        Some(declarator(&base, operator))
     }
 
     pub fn rows(&self, address: Option<u64>) -> Vec<Value> {
@@ -321,7 +380,67 @@ impl Index {
         let [id] = self.entry_points.get(&pc)?.as_slice() else {
             return None;
         };
-        self.prototype(*id, pc, abi)
+        let name = self.lineage(*id).iter().find_map(|r| r.name.clone())?;
+        let mut decl = self.prototype(*id, Some(pc), name, abi)?;
+        for a in &decl.parameters {
+            let Some((pointer, subroutine)) = a
+                .pointer_die
+                .and_then(|p| self.callback_type(p).map(|s| (p, s)))
+            else {
+                continue;
+            };
+            let Some(position) = a.source_position else {
+                continue;
+            };
+            decl.object_parameters
+                .retain(|o| o.source_position != Some(position));
+            if subroutine
+                .attributes
+                .contains_key("nonstandard_calling_convention")
+            {
+                continue;
+            }
+            let (formals, variadic) = self.formals(&[subroutine]);
+            if variadic
+                || subroutine.attributes.get("prototyped") == Some(&Value::Bool(false))
+                || (formals.is_empty()
+                    && subroutine.attributes.get("prototyped") != Some(&Value::Bool(true)))
+            {
+                continue;
+            }
+            let name = a.name.clone().unwrap_or_else(|| format!("arg{position}"));
+            let Some(signature) = self.prototype(subroutine.offset, None, name, abi) else {
+                continue;
+            };
+            if signature.complete
+                && signature.register_arguments_only
+                && signature.result_lanes.is_empty()
+                && signature.result_storage.is_none()
+                && !signature
+                    .object_parameters
+                    .iter()
+                    .any(|p| p.kind == crate::ir::object_args::Passing::ByValue)
+                && signature.parameters.iter().all(|p| p.offset.is_none())
+            {
+                decl.callback_parameters
+                    .push(crate::calls::CallbackParameter {
+                        position,
+                        entry_register: a.register.clone(),
+                        pointer_die: pointer,
+                        subroutine_die: subroutine.offset,
+                        signature,
+                    });
+            }
+        }
+        Some(decl)
+    }
+    fn callback_type(&self, pointer: usize) -> Option<&Record> {
+        let p = self.records.get(&pointer)?;
+        if p.kind != "pointer_type" {
+            return None;
+        }
+        let sub = self.unqualified(p.type_offset?, &mut Default::default())?;
+        (sub.kind == "subroutine_type").then_some(sub)
     }
     fn scalar(&self, id: usize) -> Option<crate::calls::Scalar> {
         let name = self.type_name(id, 0)?;
@@ -373,11 +492,11 @@ impl Index {
     fn prototype(
         &self,
         id: usize,
-        pc: u64,
+        pc: Option<u64>,
+        name: String,
         abi: &crate::ir::Abi,
     ) -> Option<crate::calls::Prototype> {
         let chain = self.lineage(id);
-        let name = chain.iter().find_map(|r| r.name.clone())?;
         let ret_id = chain.iter().find_map(|r| r.type_offset);
         let result_lanes = ret_id.and_then(|i| self.hfa(i)).unwrap_or_default();
         let scalar_return = ret_id.and_then(|i| self.scalar(i));
@@ -580,6 +699,7 @@ impl Index {
             });
         }
         Some(crate::calls::Prototype {
+            callback_parameters: Vec::new(),
             variadic,
             unnamed_stack_start: if variadic {
                 stack_cursor.and_then(|off| Some(off.checked_add(7)? & !7))
@@ -596,7 +716,12 @@ impl Index {
             source_order_unknown: false,
             name,
             target: pc,
-            provenance: "DWARF subprogram entry".into(),
+            provenance: if pc.is_some() {
+                "DWARF subprogram entry"
+            } else {
+                "DWARF subroutine type"
+            }
+            .into(),
             complete: complete && !unmapped_return,
             register_arguments_only: all_registers && !variadic,
             observed_caller_stack: false,

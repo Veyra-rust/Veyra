@@ -1,4 +1,4 @@
-"""Execute the actual scalar FP SSA across direct calls and compare the resulting bits."""
+"""Execute scalar FP SSA across direct calls and supplied runtime callbacks and compare the resulting bits."""
 import ctypes
 from pathlib import Path
 import tempfile
@@ -10,7 +10,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 POISON = 0xdeadbeefc0ffeeead15ea5edabad1dea
 
 
-def execute(programs, name, registers, calls, memory=None, sp=0x10000, *, candidate_register=None):
+def execute(programs, name, registers, calls, memory=None, sp=0x10000, *, candidate_register=None, runtime_targets=None):
     p = programs[name]
     blocks = {b["address"]: b for b in p["blocks"]}
     state = {f"{r}_in": v for r, v in registers.items()}
@@ -108,8 +108,12 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000, *, candid
                 continue
             if kind == "call":
                 c = n["call"]
-                target = c["name"].lstrip("_")
                 inputs = n["expr"]["args"][1]
+                if "indirect_target" in c:
+                    address = read(inputs[c["indirect_target"]["operand"]])
+                    target = runtime_targets[address]
+                else:
+                    target = c["name"].lstrip("_")
                 supplied = {a["register"]: read(inputs[a["position"]+1]) for a in c["parameters"]}
                 location = c.get("result_location")
                 if location:
@@ -123,7 +127,7 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000, *, candid
                     stack[f'sp+{slot["offset"]}'] = read(expr)
                 calls.append((target, supplied | stack))
                 low = execute(programs, target, supplied, calls, memory, child_sp,
-                              candidate_register=candidate_register)
+                              candidate_register=candidate_register, runtime_targets=runtime_targets)
                 for out in n["outputs"]:
                     state[out] = 0 if out.startswith(("fpcr_", "fpsr_", "memory_")) else POISON
                 if location:

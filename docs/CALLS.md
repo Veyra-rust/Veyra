@@ -263,3 +263,18 @@ vra ir "$out/weighted.dylib" --debug-file "$dwarf" --function relay --json |
 Each transfer reports the memory state at its own call instruction. Its `source_arity` is null for a variadic or inferred interface. Trailing slots with unconfirmed supply appear in a pseudocode comment. `supply` distinguishes a recovered store, a partial or path-dependent definition, overlap with caller-read storage, and unconfirmed supply. Extra contiguous writes with no observed callee read appear in `unconsumed_candidates`. Such a write can also initialize an unread local, so it cannot prove source arity. Without a declaration, the physical stores, loads and conversions remain available and source types and the ellipsis remain unknown.
 
 The named variadic mapping covers aligned 32- and 64-bit scalar reads on verified direct calls. Register and stack alignment for the fixed prefix must be known. For extra candidate writes, Veyra checks up to 32 consecutive eight-byte slots and stops at a gap, an ambiguous writer, caller-read storage or the caller's frame boundary. Other variadic ABIs, aggregate classification for unnamed arguments, dynamic cursors and opaque callees can leave arguments unresolved.
+
+## Typed callbacks on ARM64 Mach-O
+
+Given a matching dSYM for `typedef double (*Op)(double, double)`, Veyra can follow a call through the parameter in `double apply_op(Op op, double x, double y)`. The optimized ARM64e fixture produces these two lines. The first uses `y` in `d0` and `x` in `d1`. The second reads the new `d0` supplied by the callback and subtracts the saved `x`.
+
+```c
+double result_i2fc_0 = ptrauth_auth_ia(op, 0)(y, x);
+double fp_value_i300_0 = result_i2fc_0 - x;
+```
+
+On ARM64 the same call reads `op(y, x)`. On ARM64e the `blraaz` instruction authenticates the runtime pointer using instruction key A and a zero modifier. The call graph keeps its destination null. In the fixture, using subtraction as the callback gives 5 for `x = 2, y = 9`. Supplying addition at the same site gives 9. [Arm instruction description](https://www.scs.stanford.edu/~zyedidia/arm64/blra.html)
+
+In `signature --json`, `declaration.callback_parameters` records the parameter position, entry register, pointer and subroutine DWARF offsets, and lowered signature. In `ir --json`, a typed indirect call has `target: null`. Its `indirect_target.operand` indexes the runtime target expression separately from the memory and argument operands. The same record identifies the call instruction and any instructions tracing the pointer back to the formal. The ordinary call result and ABI clobbers still appear in SSA. In `decompile --json`, the call line maps back to the transfer, argument shuffles and verified spill or reload instructions.
+
+Recovery covers fixed-arity, register-passed scalar interfaces when the target can be traced to a declared function-pointer parameter. Missing declarations, conflicting origins, function table loads and interfaces requiring unsupported layouts keep their runtime target and unknown signature. Tests compare the recovered IR against native code at both optimization levels using two callback implementations and two argument orders. [Compiler and execution tests](../tests/callback_matrix.py)
