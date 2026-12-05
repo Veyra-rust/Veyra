@@ -229,7 +229,7 @@ impl<'nodes> Writer<'nodes> {
                     )
                 }
                 "return" => self.emit(indent, n, "return ", "; /* inferred return register */"),
-                "store" => self.emit(indent, n, "", ";"),
+                "store" | "read" => self.emit(indent, n, "", ";"),
                 "opaque_if" | "call_if" => {
                     if let Term::Apply(_, inputs) = &n.expr.term {
                         let mut from = vec![n];

@@ -1,4 +1,5 @@
 //! Bit-vector expressions and effect-aware, register/memory SSA.
+mod a64_memory;
 mod predication;
 mod vector;
 use crate::{
@@ -281,6 +282,7 @@ impl Context<'_> {
             base,
             index,
             scale,
+            index_extend,
             displacement,
             segment,
         } = a
@@ -298,7 +300,15 @@ impl Context<'_> {
             self.read(base)?
         };
         if !index.is_empty() {
+            use crate::decode::IndexExtension::*;
             let y = self.read(index)?;
+            let y = match index_extend {
+                Some(Sxtw) if y.bits == 32 => Expr::op("sext", self.bits, vec![y]),
+                Some(Uxtw) if y.bits == 32 => y.cast(self.bits),
+                Some(Sxtx | Uxtx) if y.bits == 64 => y,
+                None if y.bits == self.bits => y,
+                _ => return None,
+            };
             x = Expr::op(
                 "add",
                 self.bits,
@@ -514,80 +524,16 @@ fn stack_instruction(i: &Instruction, c: &Context) -> Option<Vec<Node>> {
         }
         return Some(out);
     }
-    if !c.arch.starts_with("arm64")
-        || !matches!(i.mnemonic.as_str(), "ldp" | "stp")
-        || ops.len() < 3
-        || ops.iter().any(|p| p.modified)
-    {
-        return None;
-    }
-    let Arg::Reg { name: a } = &ops[0].arg else {
-        return None;
-    };
-    let Arg::Reg { name: b } = &ops[1].arg else {
-        return None;
-    };
-    let (ra, wa) = c.alias(a)?;
-    let (rb, wb) = c.alias(b)?;
-    if wa != wb {
-        return None;
-    }
-    let Arg::Mem {
-        base,
-        index,
-        displacement,
-        ..
-    } = &ops[2].arg
-    else {
-        return None;
-    };
-    if !index.is_empty() {
-        return None;
-    }
-    let (base, _) = c.alias(base)?;
-    if i.writeback != 0 && (base == ra || base == rb) {
-        return None;
-    }
-    let delta = if i.writeback == 2 {
-        let Arg::Imm { value } = &ops.get(3)?.arg else {
-            return None;
-        };
-        *value
-    } else {
-        *displacement
-    };
-    let loc = || {
-        add(
-            Expr::reg(&base, c.bits),
-            if i.writeback == 2 { 0 } else { *displacement },
-        )
-    };
-    if i.mnemonic == "stp" {
-        put("store", "memory", store(loc(), c.read(a)?));
-        put(
-            "store",
-            "memory",
-            store(add(loc(), i64::from(wa / 8)), c.read(b)?),
-        );
-    } else {
-        if ra == rb || ra == base || rb == base || ra == "xzr" || rb == "xzr" {
-            return None;
-        }
-        put("assign", &ra, load(loc(), wa).cast(c.bits));
-        put(
-            "assign",
-            &rb,
-            load(add(loc(), i64::from(wa / 8)), wa).cast(c.bits),
-        );
-    }
-    if i.writeback != 0 {
-        put("assign", &base, add(Expr::reg(&base, c.bits), delta))
-    }
-    Some(out)
+    None
 }
 
 fn scalar(i: &Instruction, c: &Context, m: &str) -> Option<Vec<Node>> {
     let ops = &i.operands;
+    if c.arch.starts_with("arm64")
+        && let Some(transfer) = a64_memory::Transfer::decode(m)
+    {
+        return transfer.lift(i, c);
+    }
     if i.relocation.is_none()
         && let Some(nodes) = stack_instruction(i, c)
     {

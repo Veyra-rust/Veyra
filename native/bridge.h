@@ -8,11 +8,12 @@ extern "C" {
 #endif
 enum { REA_NEXT, REA_JUMP, REA_COND, REA_CALL, REA_RETURN, REA_STOP };
 enum { REA_REG = 1, REA_IMM = 2, REA_MEM = 3 };
+enum { REA_NO_EXT, REA_UXTW, REA_SXTW, REA_SXTX, REA_UXTX };
 typedef struct {
   int64_t imm;
   int32_t scale;
   uint16_t width;
-  uint8_t kind, access, modified, lanes, lane_bits;
+  uint8_t kind, access, modified, lanes, lane_bits, index_extend;
   char reg[24], base[24], index[24], segment[24];
 } rea_operand;
 typedef struct {

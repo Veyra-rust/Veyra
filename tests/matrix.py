@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+import a64_memory
 import arm_matrix
 import pdb_matrix
 import split_matrix
@@ -205,6 +206,7 @@ def main():
     vra = Path(args.vra).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        a64_memory.verify(vra, args.cc, root)
         vector_matrix.verify(vra, args.cc, root)
         # Inspect a licensed third-party object from the decoder installed for this build.
         libdir = Path(run("pkg-config", "--variable=libdir", "capstone").decode().strip())

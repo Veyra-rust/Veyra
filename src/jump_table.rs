@@ -78,6 +78,7 @@ pub(crate) fn recover(
             let Arg::Mem {
                 base: load_base,
                 index,
+                index_extend: None,
                 scale: 4,
                 displacement: 0,
                 segment,
@@ -112,6 +113,7 @@ pub(crate) fn recover(
             base,
             index,
             scale,
+            index_extend: None,
             displacement,
             segment,
         } => {

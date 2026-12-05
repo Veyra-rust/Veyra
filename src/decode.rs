@@ -16,6 +16,7 @@ struct RawOperand {
     modified: u8,
     lanes: u8,
     lane_bits: u8,
+    index_extend: u8,
     reg: [c_char; 24],
     base: [c_char; 24],
     index: [c_char; 24],
@@ -58,6 +59,14 @@ pub enum Flow {
     Return,
     Stop,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexExtension {
+    Uxtw,
+    Sxtw,
+    Sxtx,
+    Uxtx,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Arg {
@@ -70,6 +79,8 @@ pub enum Arg {
     Mem {
         base: String,
         index: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index_extend: Option<IndexExtension>,
         scale: i32,
         displacement: i64,
         segment: String,
@@ -194,6 +205,13 @@ impl Decoder for Capstone {
                     3 => Arg::Mem {
                         base: string(&p.base),
                         index: string(&p.index),
+                        index_extend: match p.index_extend {
+                            1 => Some(IndexExtension::Uxtw),
+                            2 => Some(IndexExtension::Sxtw),
+                            3 => Some(IndexExtension::Sxtx),
+                            4 => Some(IndexExtension::Uxtx),
+                            _ => None,
+                        },
                         scale: p.scale,
                         displacement: p.imm,
                         segment: string(&p.segment),

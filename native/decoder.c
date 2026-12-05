@@ -120,6 +120,21 @@ static void operands(rea_decoder *d, rea_instruction *o) {
       if (a.type == ARM64_OP_MEM) {
         p->kind = REA_MEM;
         p->imm = a.mem.disp;
+        if (a.mem.index && (!a.shift.type || a.shift.type == ARM64_SFT_LSL) &&
+            a.shift.value <= 4 && !a.vas && a.vector_index < 0) {
+          switch (a.ext) {
+          case ARM64_EXT_INVALID: p->index_extend = REA_NO_EXT; break;
+          case ARM64_EXT_UXTW: p->index_extend = REA_UXTW; break;
+          case ARM64_EXT_SXTW: p->index_extend = REA_SXTW; break;
+          case ARM64_EXT_SXTX: p->index_extend = REA_SXTX; break;
+          case ARM64_EXT_UXTX: p->index_extend = REA_UXTX; break;
+          default: break;
+          }
+          if (!a.ext || p->index_extend) {
+            p->scale = 1 << a.shift.value;
+            p->modified = 0;
+          }
+        }
         reg_name(d->handle, a.mem.base, p->base);
         reg_name(d->handle, a.mem.index, p->index);
       }

@@ -2,7 +2,7 @@
 use super::{Context, Expr, Node, raw_node};
 use crate::decode::{Arg, Flow, Instruction, Operand};
 
-fn vector(op: &Operand, c: &Context) -> Option<(String, u16)> {
+pub(super) fn vector(op: &Operand, c: &Context) -> Option<(String, u16)> {
     let Arg::Reg { name } = &op.arg else {
         return None;
     };
@@ -16,6 +16,8 @@ fn vector(op: &Operand, c: &Context) -> Option<(String, u16)> {
     let (prefix, digits) = name.split_at_checked(1)?;
     let n = digits.parse::<u8>().ok()?;
     let width = match prefix {
+        "b" => 8,
+        "h" => 16,
         "s" => 32,
         "d" => 64,
         "q" | "v" => 128,
