@@ -18,6 +18,8 @@ pub struct Line {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pseudocode {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_calls: Vec<crate::calls::ImportedCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_parameters: Vec<object_args::Parameter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_calls: Vec<object_args::Invocation>,
@@ -2089,6 +2091,12 @@ impl CLike {
             ));
         }
         Pseudocode {
+            import_calls: p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.nodes)
+                .filter_map(|n| n.import_call.as_deref().cloned())
+                .collect(),
             object_parameters: p.object_parameters.clone(),
             object_calls: p.object_calls.clone(),
             object_callers: p.object_callers.clone(),

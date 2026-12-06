@@ -43,6 +43,8 @@ The companion must carry a matching Mach-O UUID or ELF build ID. Source lookup u
 
 ### Follow an ARM64 Mach-O call
 
+For direct calls through Mach-O import stubs, `disasm --json` and `callgraph --json` expose `import_stub`. The instruction target and graph destination are local stub addresses. The record supplies the section, indirect-table index, symbol-table index, imported name and library install name where available. In `ir --json`, the node’s `import_call` links the branch instruction and stub to the prototype status and caller-side DWARF declaration offsets. `decompile --json` includes the same records in `import_calls`. Use the branch address in `assembly_to_lines` to find the rendered call. [Worked dylib example](CALLS.md#following-a-call-into-another-dylib)
+
 With a matching dSYM, ARM64 and ARM64e Mach-O loads and stores can use named fields such as `p->width`. The member offset, width and storage type must match the access unambiguously. Byte-address casts preserve machine displacements for padding, partial fields and unknown layouts. An exact stride can also produce `p[1].width`. [Examples with executed address checks](MACHO-PSEUDOCODE.md#byte-offsets-and-named-fields)
 
 Default ARM64 and ARM64e Mach-O pseudocode folds verified frame records and renders eligible terminal arms as early returns. Use `decompile --unoptimized` for detailed output. In JSON, `omitted_frame` explains omitted bookkeeping by instruction and SSA node. `folded_argument_copies` describes input values passed through private stack slots. Both fields are optional. [Before-and-after examples](MACHO-PSEUDOCODE.md)

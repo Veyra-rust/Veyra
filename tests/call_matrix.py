@@ -1,5 +1,6 @@
 """Value-level ABI checks for direct calls on Apple arm64 and arm64e."""
 import argparse
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -185,7 +186,16 @@ def check(vra, image, opt, companion):
         assert any(n["kind"] == "phi" for b in selected["blocks"] for n in b["nodes"])
     external = query(vra, "ir", image, "--function", "external_user", *flags)
     n, = [n for b in external["blocks"] for n in b["nodes"] if n["kind"] == "call"]
-    assert "call" not in n and n["expr"]["args"][0] == "machine_state"
+    stub = n["import_call"]["stub"]
+    assert stub["symbol"] == "_external_value" and stub["library"] is None
+    # Clang can omit the external declaration, especially at -O0.
+    recorded = companion and re.search(rb'DW_AT_name\s+\("external_value"\)', run("dwarfdump", "--debug-info", companion))
+    if recorded:
+        assert n["call"]["name"] == "external_value" and n["call"]["target"] is None
+        assert [p["abi_register"] for p in n["call"]["parameters"]] == ["w0"]
+        assert n["call"]["return_type"]["bits"] == 32
+    else:
+        assert "call" not in n and n["expr"]["args"][0] == "machine_state"
 
 
 def verify(vra, cc, root):

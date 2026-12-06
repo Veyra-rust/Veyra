@@ -19,6 +19,7 @@ import hfa_matrix
 import byval_matrix
 import callback_matrix
 import member_callback_matrix
+import import_stub_matrix
 import variadic_matrix
 import stack_hfa_matrix
 import indirect_result_matrix
@@ -303,6 +304,7 @@ def main():
             variadic_matrix.verify(vra, args.cc, root)
             callback_matrix.verify(vra, args.cc, root)
             member_callback_matrix.verify(vra, args.cc, root)
+            import_stub_matrix.verify(vra, args.cc, root)
             indirect_result_matrix.verify(vra, args.cc, root)
         a64_memory.verify(vra, args.cc, root)
         vector_matrix.verify(vra, args.cc, root)

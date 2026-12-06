@@ -35,6 +35,8 @@ pub struct Block {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_stub: Option<Box<crate::macho::stubs::ImportStub>>,
     pub from: u64,
     pub to: Option<u64>,
     pub kind: String,
@@ -186,6 +188,7 @@ pub fn traverse(
                             pending.push_back((target, None));
                         }
                         refs.push(Reference {
+                            import_stub: None,
                             from: pc,
                             to: Some(target),
                             kind: "jump_table_candidate".into(),
@@ -205,6 +208,7 @@ pub fn traverse(
             if matches!(i.flow, Flow::Jump | Flow::Call | Flow::Conditional)
                 && !i.conditional_return()
             {
+                let import_stub = crate::macho::stubs::call(image, &i).map(Box::new);
                 refs.push(Reference {
                     from: pc,
                     to: i.target,
@@ -217,10 +221,12 @@ pub fn traverse(
                     }
                     .into(),
                     target_mode: i.target_mode(),
-                    symbol: i
-                        .relocation
-                        .clone()
+                    symbol: import_stub
+                        .as_ref()
+                        .and_then(|s| s.symbol.clone())
+                        .or_else(|| i.relocation.clone())
                         .or_else(|| i.target.and_then(|a| image.name(a).map(str::to_owned))),
+                    import_stub,
                 });
             }
             if arch.starts_with("arm64")
@@ -229,6 +235,7 @@ pub fn traverse(
                 && let Some(Arg::Imm { value }) = i.operands.get(1).map(|op| &op.arg)
             {
                 refs.push(Reference {
+                    import_stub: None,
                     from: pc,
                     to: Some(*value as u64),
                     kind: if i.mnemonic == "adrp" { "page" } else { "data" }.into(),
@@ -250,6 +257,7 @@ pub fn traverse(
                     && i.relocation.is_none()
                 {
                     refs.push(Reference {
+                        import_stub: None,
                         from: pc,
                         to: i.end().checked_add_signed(*displacement),
                         kind: "data".into(),
@@ -260,6 +268,7 @@ pub fn traverse(
             }
             if i.relocation.is_some() && i.flow == Flow::Next {
                 refs.push(Reference {
+                    import_stub: None,
                     from: pc,
                     to: None,
                     kind: "relocation".into(),

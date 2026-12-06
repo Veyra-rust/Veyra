@@ -290,6 +290,11 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
             };
             for link in &mut rows {
                 if let Some(a) = link.reference.to
+                    && link
+                        .reference
+                        .import_stub
+                        .as_ref()
+                        .is_none_or(|s| s.symbol.is_none())
                     && let Some(name) = e.names.get(&a)
                 {
                     link.reference.symbol = Some(name.clone());
@@ -375,6 +380,7 @@ pub fn query(e: &mut Engine, cmd: &str, o: &Options, seek: Option<u64>) -> Resul
                 let mut f = e.function(a, o.budget)?;
                 for r in &mut f.references {
                     if let Some(a) = r.to
+                        && r.import_stub.as_ref().is_none_or(|s| s.symbol.is_none())
                         && e.names.contains_key(&a)
                     {
                         r.symbol = Some(e.name(a));
@@ -550,6 +556,12 @@ fn disassembly<'a>(
             && (e.names.contains_key(&a) || e.image.name(a).is_some())
         {
             row["symbol"] = json!(e.name(a))
+        }
+        if let Some(stub) = crate::macho::stubs::call(&e.image, i) {
+            if let Some(name) = &stub.symbol {
+                row["symbol"] = json!(name);
+            }
+            row["import_stub"] = json!(stub);
         }
         if let Some(comment) = e.comments.get(&i.address) {
             row["comment"] = json!(comment)
@@ -750,6 +762,9 @@ pub fn print(w: &mut impl Write, cmd: &str, mut v: Value, o: &Options) -> Result
                 if !i[k].is_null() {
                     write!(w, "  ; {}", cell(k, &i[k]))?
                 }
+            }
+            if let Some(library) = i["import_stub"]["library"].as_str() {
+                write!(w, "  ; {}", printable(library))?;
             }
             writeln!(w)?
         }

@@ -300,8 +300,27 @@ pub struct PointerLayout {
     pub stride: Option<u64>,
     pub members: Vec<Member>,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportPrototype {
+    UnresolvedImport,
+    MissingDeclaration,
+    IncompleteDeclaration,
+    ConflictingDeclarations,
+    Declared,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportedCall {
+    pub instruction: u64,
+    pub stub: crate::macho::stubs::ImportStub,
+    pub prototype_status: ImportPrototype,
+    pub declaration_dies: Vec<usize>,
+}
+
 #[derive(Default)]
 pub(crate) struct Interfaces {
+    pub import_declarations: BTreeMap<u64, (ImportPrototype, Vec<usize>)>,
     pub unresolved_callbacks: BTreeMap<u64, UnresolvedCallback>,
     pub callback_origins: BTreeMap<u64, CallbackOrigin>,
     pub object_callers: Vec<ir::object_args::Invocation>,
@@ -512,6 +531,23 @@ impl Recovery<'_> {
                 sites.insert(i.address, proto);
             }
         }
+        let mut import_declarations = BTreeMap::new();
+        if let Some(index) = &self.recorded {
+            for r in &f.references {
+                let Some(name) = r.import_stub.as_ref().and_then(|s| s.symbol.as_ref()) else {
+                    continue;
+                };
+                let (dies, result) = index.external(name, &self.abi);
+                let status = match result {
+                    Ok(proto) => {
+                        sites.insert(r.from, proto);
+                        ImportPrototype::Declared
+                    }
+                    Err(status) => status,
+                };
+                import_declarations.insert(r.from, (status, dies.to_vec()));
+            }
+        }
         // Restrict tail interfaces to resolved, nonlocal branch edges into a
         // known function body. Imports, veneers and indirect transfers stay explicit.
         for b in &f.blocks {
@@ -533,6 +569,7 @@ impl Recovery<'_> {
             }
         }
         let mut interfaces = Interfaces {
+            import_declarations,
             macho: true,
             declaration: self.declaration(f.entry),
             sites,

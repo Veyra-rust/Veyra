@@ -78,6 +78,8 @@ fn mask(w: u16) -> u64 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Node {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_call: Option<Box<crate::calls::ImportedCall>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unresolved_callback: Option<Box<crate::calls::UnresolvedCallback>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<crate::calls::Call>,
@@ -402,6 +404,7 @@ impl Context<'_> {
 }
 fn raw_node(i: &Instruction, n: usize, kind: &str, dest: Option<String>, expr: Expr) -> Node {
     Node {
+        import_call: None,
         unresolved_callback: None,
         call: None,
         id: format!("i{:x}_{n}", i.address),
@@ -1103,6 +1106,11 @@ pub(crate) fn lift_with_calls(
 ) -> Result<Program> {
     let bits = if f.arch.contains("64") { 64 } else { 32 };
     let mut registers = BTreeMap::new();
+    let imports: BTreeMap<_, _> = f
+        .references
+        .iter()
+        .filter_map(|r| Some((r.from, r.import_stub.as_deref()?)))
+        .collect();
     let mut slots = BTreeSet::new();
     let mut blocks = vec![];
     for b in &f.blocks {
@@ -1136,6 +1144,32 @@ pub(crate) fn lift_with_calls(
                 &abi,
             ) {
                 if n.kind == "call" {
+                    if let Some(&stub) = imports.get(&i.address) {
+                        use crate::calls::ImportPrototype;
+                        let (prototype_status, declaration_dies) = interfaces
+                            .import_declarations
+                            .get(&i.address)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                (
+                                    if stub.symbol.is_some() {
+                                        ImportPrototype::MissingDeclaration
+                                    } else {
+                                        ImportPrototype::UnresolvedImport
+                                    },
+                                    Vec::new(),
+                                )
+                            });
+                        if let Some(name) = &stub.symbol {
+                            n.text = Some(name.clone());
+                        }
+                        n.import_call = Some(Box::new(crate::calls::ImportedCall {
+                            instruction: i.address,
+                            stub: stub.clone(),
+                            prototype_status,
+                            declaration_dies,
+                        }));
+                    }
                     n.unresolved_callback = interfaces
                         .unresolved_callbacks
                         .get(&i.address)
@@ -1272,6 +1306,7 @@ pub(crate) fn lift_with_calls(
                             incoming: vec![],
                             outputs: vec![],
                             text: None,
+                            import_call: None,
                             unresolved_callback: None,
                             call: None,
                         });
@@ -1358,6 +1393,7 @@ pub(crate) fn lift_with_calls(
                     });
                 }
                 phis.push(Node {
+                    import_call: None,
                     unresolved_callback: None,
                     call: None,
                     id: dest.clone(),

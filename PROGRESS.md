@@ -1,6 +1,6 @@
 # Veyra project progress
 
-**5 December 2026** · Version **0.2.0** · CLI command `vra` · [Release downloads](https://github.com/speedyfriend433/Veyra/releases)
+**6 December 2026** · Version **0.2.0** · CLI command `vra` · [Release downloads](https://github.com/speedyfriend433/Veyra/releases)
 
 Veyra can take a compiled function from a file on disk to assembly, a control-flow graph, typed intermediate representation (IR) and C-like pseudocode. Each pseudocode line links back to its IR nodes and machine instructions. This makes it usable today for inspecting binaries and understanding functions whose instructions are covered by the lifter. The main limits are instruction coverage and reconstructing source-level structure when a compiler omits or transforms it. [Example terminal session](README.md#first-session) · [CLI reference](docs/CLI.md)
 
@@ -26,6 +26,8 @@ Veyra can take a compiled function from a file on disk to assembly, a control-fl
 | Performance and extensions | Uses memory mapping, optional immutable snapshots, on-demand decoding, worker limits, cancellation and bounded persistent caches. Symbol, section and string listings stream rows. Rust callers can register loaders, decoders, lifters, analysis passes, calling conventions, metadata readers, renderers and storage backends. An external consumer is built by CI. Version 0.2.0 includes an explicit `--plugin` option for native C ABI metadata commands. |
 
 ## Verification and distribution
+
+- **Mach-O import calls.** Direct calls through `__stubs` and `__auth_stubs` link the local branch and stub to an undefined symbol and its library. The caller’s matching dSYM can supply an external prototype. The regression matrix compares both stub addresses with `otool -Iv`, checks damaged and conflicting records, and executes recovered IR against native results at `-O0` and `-O2` on ARM64 and ARM64e. [Example and evidence](docs/CALLS.md#following-a-call-into-another-dylib)
 
 - **Callbacks loaded from typed struct members.** A matching Mach-O dSYM connects a unique full-width member load to its callback signature on ARM64 and ARM64e. An intervening overwrite keeps the original load visible. The tests dispatch different functions from neighboring fields, compare native and recovered results and check the optimized authenticated tail transfer. [Worked example and limits](docs/CALLS.md#callbacks-loaded-from-struct-members)
 

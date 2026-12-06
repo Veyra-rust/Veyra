@@ -1,4 +1,5 @@
 //! Mach-O load-command evidence. Keep independent tables independently readable.
+pub mod stubs;
 use crate::{
     Result, bounded,
     image::{Header, Slice},

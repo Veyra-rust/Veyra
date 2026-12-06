@@ -93,6 +93,7 @@ pub struct Layout {
     pub warnings: Vec<String>,
 }
 pub struct Image {
+    stubs: OnceLock<Option<crate::macho::stubs::Table>>,
     recovery: OnceLock<crate::macho::Recovery>,
     layout: Layout,
     code_sections: Vec<usize>,
@@ -671,6 +672,7 @@ impl Image {
             code_sections,
             map,
             digest: OnceLock::new(),
+            stubs: OnceLock::new(),
             recovery: OnceLock::new(),
         })
     }
@@ -690,6 +692,12 @@ impl Image {
             );
         }
         Ok(())
+    }
+    pub(crate) fn import_stub(&self, target: u64) -> Option<crate::macho::stubs::ImportStub> {
+        self.stubs
+            .get_or_init(|| crate::macho::stubs::Table::read(self))
+            .as_ref()?
+            .lookup(self, target)
     }
     pub fn object(&self) -> Result<object::File<'_>> {
         self.require_sections()?;

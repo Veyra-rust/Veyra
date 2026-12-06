@@ -309,3 +309,23 @@ return ptrauth_auth_ia(saved, 0)(y, x);
 In `ir --json`, `call.indirect_target.member` identifies the object parameter, member name, byte offset, access width and DWARF offsets for the member, pointer and subroutine type. Its `load`, `loaded_ssa` and `memory_ssa` identify the original instruction, the value it produced and the memory state it read. The enclosing `indirect_target.instruction` and `mnemonic` identify the transfer. The pseudocode can inline a sole nonvolatile load across pure register operations within the same block. Stores, calls, other memory accesses and volatile reads keep a named snapshot at the load site.
 
 Recovery currently covers uniquely identified, full-width members of declared objects passed by pointer in a register, with the same scalar call interfaces supported for callback parameters. A verified private spill can retain the loaded pointer across an exact store to a declared field of a caller-supplied object. Unknown writes and calls interrupt that spill proof. A single-block leaf that preserves SP, LR and the nonvolatile registers can forward a compatible result through a terminal member jump, marked `tail_transfer`. Ambiguous unions, partial pointer reads and missing declarations retain machine-level evidence. [Compiler and numerical regressions](../tests/member_callback_matrix.py)
+
+## Following a call into another dylib
+
+The two fixtures compile into separate libraries. In an Apple Clang ARM64e build at `-O2`, `vra disasm libUse.dylib --function _use_diff` shows the local branch and the imported identity on the same line.
+
+```text
+0x0000000000000420  bl        0x458  ; _imported_diff  ; @loader_path/libOps.dylib
+0x0000000000000424  add       w0, w0, #5
+```
+
+`otool -Iv libUse.dylib` identifies slot `0x458` in `__auth_stubs` as symbol index 15, `_imported_diff`. The adjacent slot at `0x468` uses index 16, `_imported_sum`. The ordinal in the undefined symbol record identifies the dependency. The runtime address of the implementation remains unknown.
+
+With the matching caller dSYM, `vra decompile libUse.dylib --function _use_diff --debug-file libUse.dylib.dSYM/Contents/Resources/DWARF/libUse.dylib` recovers these statements.
+
+```c
+int result_i420_0 = imported_diff(y, x);
+return (result_i420_0 + 5);
+```
+
+Without a matching declaration, the call reads `call_unknown_signature("_imported_diff")`. Missing prototypes, incompatible declarations and unusable indirect-symbol entries have distinct JSON states. The resolver handles direct calls to complete stub slots backed by the selected slice's indirect symbol table. Runtime-loaded function pointers and standalone object relocations use other analysis paths. The fixture also checks the usual ARM64 `__stubs` section, a damaged slot and its readable neighbor, and the arguments and results of native calls. [Regression matrix](../tests/import_stub_matrix.py)

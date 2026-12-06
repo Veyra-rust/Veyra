@@ -65,6 +65,7 @@ struct Budget {
 pub(crate) struct Index {
     records: BTreeMap<usize, Record>,
     selected: Vec<usize>,
+    externals: BTreeMap<String, Vec<usize>>,
     entry_points: BTreeMap<u64, Vec<usize>>,
 }
 
@@ -114,6 +115,7 @@ impl Index {
         budget: &mut Budget,
     ) -> Result<()> {
         let mut parents = Vec::new();
+        let mut cpp = false;
         let mut entries = unit.entries();
         while let Some(entry) = entries.next_dfs()? {
             crate::bounded(budget.visited)?;
@@ -123,6 +125,12 @@ impl Index {
                 return Err("invalid or excessive DWARF nesting".into());
             }
             parents.truncate(depth);
+            if depth == 0 {
+                cpp = matches!(entry.attr_value(DW_AT_language), Some(AttributeValue::Language(lang))
+                    if [DW_LANG_C_plus_plus, DW_LANG_C_plus_plus_03, DW_LANG_C_plus_plus_11,
+                        DW_LANG_C_plus_plus_14, DW_LANG_C_plus_plus_17, DW_LANG_C_plus_plus_20,
+                        DW_LANG_ObjC_plus_plus].contains(&lang));
+            }
             let parent = parents.last().copied().flatten();
             let tag = entry.tag();
             let kind = tag
@@ -152,7 +160,7 @@ impl Index {
                 parents.push(None);
                 continue;
             };
-            let record = Self::record(unit, entry, offset, kind, &mut budget.name_bytes)?;
+            let mut record = Self::record(unit, entry, offset, kind, &mut budget.name_bytes)?;
             if tag == DW_TAG_subprogram
                 && let Some(pc) = address
             {
@@ -174,6 +182,31 @@ impl Index {
                 };
                 if let Some(pc) = pc {
                     self.entry_points.entry(pc).or_default().push(offset);
+                } else if entry.attr_value(DW_AT_declaration) == Some(AttributeValue::Flag(true))
+                    && entry.attr_value(DW_AT_external) == Some(AttributeValue::Flag(true))
+                {
+                    if cpp {
+                        record.attributes.insert("prototyped", json!(true));
+                    }
+                    let linkage = entry
+                        .attr_value(DW_AT_linkage_name)
+                        .or_else(|| entry.attr_value(DW_AT_MIPS_linkage_name));
+                    let key = if let Some(value) = linkage {
+                        let s = unit.attr_string(value)?;
+                        budget.name_bytes = budget
+                            .name_bytes
+                            .checked_add(s.bytes().len())
+                            .ok_or("DWARF name size overflow")?;
+                        if budget.name_bytes > 64 << 20 {
+                            return Err("DWARF name budget exceeded".into());
+                        }
+                        std::str::from_utf8(s.bytes()).ok().map(str::to_owned)
+                    } else {
+                        record.name.clone()
+                    };
+                    if let Some(key) = key {
+                        self.externals.entry(key).or_default().push(offset);
+                    }
                 }
             }
             self.records.insert(offset, record);
@@ -241,7 +274,7 @@ impl Index {
         {
             attributes.insert("passing_convention", json!("by_reference"));
         }
-        if kind == "subroutine_type" {
+        if matches!(kind, "subroutine_type" | "subprogram") {
             if let Some(cc) = e.attr_value(DW_AT_calling_convention)
                 && cc != AttributeValue::CallingConvention(DW_CC_normal)
             {
@@ -370,6 +403,57 @@ impl Index {
                 item
             })
             .collect()
+    }
+
+    /// Mach-O prepends one underscore to the platform-independent linkage name.
+    pub(crate) fn external(
+        &self,
+        symbol: &str,
+        abi: &crate::ir::Abi,
+    ) -> (
+        &[usize],
+        std::result::Result<crate::calls::Prototype, crate::calls::ImportPrototype>,
+    ) {
+        use crate::calls::ImportPrototype::*;
+        let Some(ids) = symbol
+            .strip_prefix('_')
+            .and_then(|name| self.externals.get(name))
+        else {
+            return (&[], Err(MissingDeclaration));
+        };
+        let result = (|| {
+            let mut signature = None;
+            for id in ids {
+                let record = &self.records[id];
+                if record.attributes.get("prototyped") != Some(&Value::Bool(true))
+                    || record
+                        .attributes
+                        .contains_key("nonstandard_calling_convention")
+                {
+                    return Err(IncompleteDeclaration);
+                }
+                let key = (
+                    self.callback_types(record).ok_or(IncompleteDeclaration)?,
+                    self.formals(&[record]).1,
+                );
+                if signature.as_ref().is_some_and(|s| *s != key) {
+                    return Err(ConflictingDeclarations);
+                }
+                signature = Some(key);
+            }
+            let id = ids[0];
+            let name = self.records[&id]
+                .name
+                .clone()
+                .ok_or(IncompleteDeclaration)?;
+            let mut proto = self
+                .prototype(id, None, name, abi)
+                .filter(|p| p.complete)
+                .ok_or(IncompleteDeclaration)?;
+            proto.provenance = "DWARF external declaration".into();
+            Ok(proto)
+        })();
+        (ids, result)
     }
 
     pub(crate) fn at_entry(
