@@ -2,6 +2,7 @@
 import ctypes
 from pathlib import Path
 import re
+import signal
 import subprocess
 
 from fp_call_matrix import execute
@@ -137,7 +138,30 @@ def uncertainty(vra, cc, image):
         assert any("objc_msgSend_unknown_signature(" in l["text"] for l in output["lines"])
 
 
+def can_run_arm64e(cc, root):
+    # Probe the host's third-party arm64e execution ABI independently of the fixture.
+    probe = root / "message-arm64e-probe"
+    run(cc, "-arch", "arm64e", "-x", "objective-c", "-", "-lobjc", "-o", probe, input=b"""
+        #import <objc/runtime.h>
+        int main(void) { return sel_registerName("probe") == (SEL)0; }
+    """)
+    try:
+        result = subprocess.run([probe], capture_output=True)
+    except OSError as err:
+        if err.errno == 86:  # Darwin EBADARCH
+            return False
+        raise
+    if result.returncode == -signal.SIGKILL:
+        return False
+    result.check_returncode()
+    return True
+
+
 def verify(vra, cc, root):
+    native_arm64e = can_run_arm64e(cc, root)
+    if not native_arm64e:
+        print("Host cannot launch the ARM64e probe. Comparing ARM64e IR with the native ARM64 fixture.")
+
     wrapper_cc = cc
     if subprocess.run([cc, "-fobjc-msgsend-selector-stubs", "-x", "objective-c", "-fsyntax-only", "-"],
                       input=b"", capture_output=True).returncode:
@@ -148,13 +172,9 @@ def verify(vra, cc, root):
         for form in ("stub", "generic"):
             for arch in ("arm64", "arm64e"):
                 image = build(cc, root / f"message-{arch}-{opt}-{form}", arch, opt, form, wrapper_cc)
-                try:
-                    actual = native(image)
-                except OSError as err:
-                    if arch != "arm64e" or err.errno != 86:  # EBADARCH on hosts without the arm64e execution ABI
-                        raise
-                    actual = native(root / f"message-arm64-{opt}-{form}/adjust")
-                    print("Using native arm64 result for the arm64e IR comparison on this host")
+                oracle = (root / f"message-arm64-{opt}-{form}/adjust"
+                          if arch == "arm64e" and not native_arm64e else image)
+                actual = native(oracle)
                 assert actual == [(-2, 2, 9)]*2 + [(12, 2, 9)] + [(16, 2, 9)]*2 + [(12, 2, 9)]
                 check(vra, image, form, actual)
                 if (arch,opt,form) == ("arm64",2,"stub"):
