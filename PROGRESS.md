@@ -27,6 +27,8 @@ Veyra can take a compiled function from a file on disk to assembly, a control-fl
 
 ## Verification and distribution
 
+- **Objective-C instance sends.** ARM64 and ARM64e Mach-O pseudocode renders fixed-arity integer messages through selector stubs and the generic dispatcher. The call graph, IR and pseudocode preserve dispatcher, selector and operand provenance. Two receiver classes exercise the same call site and receive the same arguments with different results. Conflicting signatures and runtime-selected selectors remain explicit. [Example and remaining scope](docs/CALLS.md#following-an-objective-c-instance-message)
+
 - **Mach-O import calls.** Direct calls through `__stubs` and `__auth_stubs` link the local branch and stub to an undefined symbol and its library. The caller’s matching dSYM can supply an external prototype. The regression matrix compares both stub addresses with `otool -Iv`, checks damaged and conflicting records, and executes recovered IR against native results at `-O0` and `-O2` on ARM64 and ARM64e. [Example and evidence](docs/CALLS.md#following-a-call-into-another-dylib)
 
 - **Callbacks loaded from typed struct members.** A matching Mach-O dSYM connects a unique full-width member load to its callback signature on ARM64 and ARM64e. An intervening overwrite keeps the original load visible. The tests dispatch different functions from neighboring fields, compare native and recovered results and check the optimized authenticated tail transfer. [Worked example and limits](docs/CALLS.md#callbacks-loaded-from-struct-members)

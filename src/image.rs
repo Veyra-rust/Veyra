@@ -93,6 +93,7 @@ pub struct Layout {
     pub warnings: Vec<String>,
 }
 pub struct Image {
+    objc: OnceLock<crate::runtime::Methods>,
     stubs: OnceLock<Option<crate::macho::stubs::Table>>,
     recovery: OnceLock<crate::macho::Recovery>,
     layout: Layout,
@@ -672,6 +673,7 @@ impl Image {
             code_sections,
             map,
             digest: OnceLock::new(),
+            objc: OnceLock::new(),
             stubs: OnceLock::new(),
             recovery: OnceLock::new(),
         })
@@ -692,6 +694,18 @@ impl Image {
             );
         }
         Ok(())
+    }
+    pub(crate) fn methods(&self) -> crate::Result<&crate::runtime::Methods> {
+        if self.objc.get().is_none() {
+            let _ = self.objc.set(crate::runtime::Methods::read(self)?);
+        }
+        Ok(self.objc.get().unwrap())
+    }
+    pub(crate) fn import_pointer(&self, target: u64) -> Option<crate::macho::stubs::ImportStub> {
+        self.stubs
+            .get_or_init(|| crate::macho::stubs::Table::read(self))
+            .as_ref()?
+            .pointer(self, target)
     }
     pub(crate) fn import_stub(&self, target: u64) -> Option<crate::macho::stubs::ImportStub> {
         self.stubs

@@ -14,12 +14,12 @@ use std::{
     path::Path,
 };
 const GRAPH: &str = if cfg!(feature = "legacy-capstone") {
-    "cfg-17-legacy"
+    "cfg-18-legacy"
 } else {
-    "cfg-17-opstone"
+    "cfg-18-opstone"
 };
-const IR: &str = "ir-22";
-const INDEX: &str = "index-7";
+const IR: &str = "ir-23";
+const INDEX: &str = "index-8";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Found {
     pub address: u64,
@@ -413,6 +413,7 @@ impl Engine {
                         for r in f.references {
                             if r.kind == "call"
                                 && r.import_stub.is_none()
+                                && r.objc_dispatch.is_none()
                                 && let Some(t) = r.to.filter(|&t| {
                                     self.image.code(t).is_some()
                                         && !done.contains(&(t, r.target_mode))

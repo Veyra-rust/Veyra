@@ -72,7 +72,7 @@ pub struct Argument {
     pub name: Option<String>,
     pub type_name: Option<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Prototype {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callback_parameters: Vec<CallbackParameter>,
@@ -320,6 +320,7 @@ pub struct ImportedCall {
 
 #[derive(Default)]
 pub(crate) struct Interfaces {
+    pub messages: BTreeMap<u64, crate::ir::objc::Message>,
     pub import_declarations: BTreeMap<u64, (ImportPrototype, Vec<usize>)>,
     pub unresolved_callbacks: BTreeMap<u64, UnresolvedCallback>,
     pub callback_origins: BTreeMap<u64, CallbackOrigin>,
@@ -357,7 +358,7 @@ fn direct(image: &Image, i: &Instruction, stubs: &BTreeSet<usize>) -> Option<u64
     };
     let (sec, _) = image.code(target)?;
     // Linker veneers carry no source-level parameter evidence.
-    if stubs.contains(&sec.index) || sec.name == "__stub_helper" {
+    if stubs.contains(&sec.index) || matches!(sec.name.as_str(), "__stub_helper" | "__objc_stubs") {
         return None;
     }
     Some(target)
@@ -534,6 +535,9 @@ impl Recovery<'_> {
         let mut import_declarations = BTreeMap::new();
         if let Some(index) = &self.recorded {
             for r in &f.references {
+                if r.objc_dispatch.is_some() {
+                    continue;
+                }
                 let Some(name) = r.import_stub.as_ref().and_then(|s| s.symbol.as_ref()) else {
                     continue;
                 };
@@ -575,6 +579,28 @@ impl Recovery<'_> {
             sites,
             ..Default::default()
         };
+        for r in &f.references {
+            if let Some(dispatch) = &r.objc_dispatch {
+                interfaces
+                    .messages
+                    .insert(r.from, ir::objc::Message::new(r.from, dispatch));
+            }
+        }
+        if !interfaces.messages.is_empty() {
+            let probe = ir::lift_with_calls(
+                f,
+                self.abi,
+                self.engine.components.lifter.as_ref(),
+                &interfaces,
+            )?;
+            ir::objc::bind(
+                &self.engine.image,
+                &probe,
+                &mut interfaces,
+                self.recorded.as_ref(),
+                &self.abi,
+            )?;
+        }
         if interfaces.declaration.as_ref().is_some_and(|d| {
             !d.callback_parameters.is_empty()
                 || d.object_parameters

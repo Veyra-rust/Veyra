@@ -36,6 +36,8 @@ pub struct Block {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reference {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objc_dispatch: Option<Box<crate::macho::objc::Dispatch>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_stub: Option<Box<crate::macho::stubs::ImportStub>>,
     pub from: u64,
     pub to: Option<u64>,
@@ -188,6 +190,7 @@ pub fn traverse(
                             pending.push_back((target, None));
                         }
                         refs.push(Reference {
+                            objc_dispatch: None,
                             import_stub: None,
                             from: pc,
                             to: Some(target),
@@ -226,6 +229,8 @@ pub fn traverse(
                         .and_then(|s| s.symbol.clone())
                         .or_else(|| i.relocation.clone())
                         .or_else(|| i.target.and_then(|a| image.name(a).map(str::to_owned))),
+                    objc_dispatch: crate::macho::objc::dispatch(image, &i, import_stub.as_deref())
+                        .map(Box::new),
                     import_stub,
                 });
             }
@@ -235,6 +240,7 @@ pub fn traverse(
                 && let Some(Arg::Imm { value }) = i.operands.get(1).map(|op| &op.arg)
             {
                 refs.push(Reference {
+                    objc_dispatch: None,
                     import_stub: None,
                     from: pc,
                     to: Some(*value as u64),
@@ -257,6 +263,7 @@ pub fn traverse(
                     && i.relocation.is_none()
                 {
                     refs.push(Reference {
+                        objc_dispatch: None,
                         import_stub: None,
                         from: pc,
                         to: i.end().checked_add_signed(*displacement),
@@ -268,6 +275,7 @@ pub fn traverse(
             }
             if i.relocation.is_some() && i.flow == Flow::Next {
                 refs.push(Reference {
+                    objc_dispatch: None,
                     import_stub: None,
                     from: pc,
                     to: None,
@@ -380,6 +388,29 @@ pub fn traverse(
         }
     }
     refs.sort_by_key(|x| (x.from, x.to));
+    if image.header.format == "MachO" && arch.starts_with("arm64") {
+        for b in &blocks {
+            for (pos, i) in b
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.flow == Flow::Call && i.target.is_none())
+            {
+                if let Some(dispatch) = crate::macho::objc::indirect(image, &b.instructions[..=pos])
+                {
+                    let first = refs.partition_point(|r| r.from < i.address);
+                    if let Some(r) = refs[first..]
+                        .iter_mut()
+                        .take_while(|r| r.from == i.address)
+                        .find(|r| r.kind == "call")
+                    {
+                        r.symbol = Some(dispatch.dispatcher.clone());
+                        r.objc_dispatch = Some(Box::new(dispatch));
+                    }
+                }
+            }
+        }
+    }
     let graph = graph::properties(&blocks)?;
     Ok(Function {
         entry,

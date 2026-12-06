@@ -329,3 +329,26 @@ return (result_i420_0 + 5);
 ```
 
 Without a matching declaration, the call reads `call_unknown_signature("_imported_diff")`. Missing prototypes, incompatible declarations and unusable indirect-symbol entries have distinct JSON states. The resolver handles direct calls to complete stub slots backed by the selected slice's indirect symbol table. Runtime-loaded function pointers and standalone object relocations use other analysis paths. The fixture also checks the usual ARM64 `__stubs` section, a damaged slot and its readable neighbor, and the arguments and results of native calls. [Regression matrix](../tests/import_stub_matrix.py)
+
+## Following an Objective-C instance message
+
+`adjust(Calculator *receiver, int x, int y)` sends `combine:with:` to its receiver and adds five. In the optimized ARM64e selector-stub fixture, the matching dSYM produces these statements.
+
+```objc
+int result_i1000008b0_0 = [receiver combine:y with:x];
+return (result_i1000008b0_0 + 5);
+```
+
+The receiver enters in `x0`. The wrapper moves `x` to `x3` and forwards `y` in `x2`. The selector stub loads `x1` from the image’s selector-reference table and transfers control to the imported dispatcher. In the generic variant the selector-reference load is in the wrapper. Clang can call the generic dispatcher through a local import stub or through an import pointer loaded into a register.
+
+```sh
+vra callgraph ./adjust --json
+vra ir ./adjust --function _adjust --json
+vra decompile ./adjust --function _adjust --debug-file ./adjust.dSYM/Contents/Resources/DWARF/adjust --json
+```
+
+The call graph’s `objc_dispatch` records how control reaches the dispatcher. An indirect call via the GOT keeps a null graph destination and records the import-pointer address separately. The runtime-selected method’s address stays unknown for both forms. Each `ir` call node carries a `message`. The same record appears in `decompile` under `messages`. It includes the receiver, selector expression, explicit arguments in source order, signature evidence, and contributing instruction addresses. Arguments in this record are the SSA values at the call before simplification. Use `assembly_to_lines` to locate the rendered expression from a contributing instruction.
+
+A declared receiver class and a matching DWARF instance-method declaration can establish the integer signature. Veyra also reads relative and pointer-based method lists in linked images. Matching observed runtime encodings supply an inferred signature when the caller lacks a declaration. Encodings do not identify the runtime implementation or establish a variadic tail. Conflicting declarations or encodings leave the selector visible and the prototype uncertain. A runtime `SEL` passed by the caller can appear as `objc_msgSend_unknown_signature(receiver, sel)`.
+
+The fixture uses the same call site with two receiver classes. Both receive `(2, 9)`. The subtracting implementation gives a wrapper result of `−2` and the adding implementation gives `16`. The matrix compares recovered IR with native execution, checks the selector and argument instruction mappings, and exercises missing and conflicting method evidence. This recovery covers ordinary integer instance methods. Super dispatch, aggregate and floating-point method interfaces, and shared-cache method tables remain open. [Fixture and regression matrix](../tests/message_matrix.py) · [Apple Objective-C runtime method-list layout](https://github.com/apple-oss-distributions/objc4/blob/main/runtime/objc-runtime-new.h)

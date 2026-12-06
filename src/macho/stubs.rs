@@ -24,6 +24,7 @@ pub struct ImportStub {
 
 pub(crate) struct Table {
     sections: BTreeMap<usize, (u32, u32)>,
+    pointers: BTreeMap<usize, u32>,
     symtab: Option<SymtabCommand<Endianness>>,
     dysymtab: Option<DysymtabCommand<Endianness>>,
     two_level: bool,
@@ -53,11 +54,23 @@ impl Table {
                 })
             })
             .collect::<BTreeMap<_, _>>();
-        if sections.is_empty() {
+        let pointers = file
+            .sections()
+            .filter_map(|s| {
+                let section = s.macho_section();
+                matches!(
+                    section.section_type(endian),
+                    S_LAZY_SYMBOL_POINTERS | S_NON_LAZY_SYMBOL_POINTERS
+                )
+                .then(|| (s.index().0, section.reserved1(endian)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if sections.is_empty() && pointers.is_empty() {
             return None;
         }
         let mut table = Self {
             sections,
+            pointers,
             endian,
             two_level: file.macho_header().flags(endian).contains(MH_TWOLEVEL),
             symtab: None,
@@ -89,6 +102,33 @@ impl Table {
     pub(crate) fn lookup(&self, image: &Image, target: u64) -> Option<ImportStub> {
         let (section, _) = image.code(target)?;
         let &(start, stride) = self.sections.get(&section.index)?;
+        self.entry(image, section, target, start, stride)
+    }
+
+    pub(crate) fn pointer(&self, image: &Image, target: u64) -> Option<ImportStub> {
+        let section = image.sections.iter().find(|s| {
+            target
+                .checked_sub(s.address)
+                .is_some_and(|off| off < s.file_size)
+                && self.pointers.contains_key(&s.index)
+        })?;
+        self.entry(
+            image,
+            section,
+            target,
+            self.pointers[&section.index],
+            u32::from(image.header.bits) / 8,
+        )
+    }
+
+    fn entry(
+        &self,
+        image: &Image,
+        section: &crate::image::Section,
+        target: u64,
+        start: u32,
+        stride: u32,
+    ) -> Option<ImportStub> {
         let offset = target.checked_sub(section.address)?;
         let stride = u64::from(stride);
         if stride == 0

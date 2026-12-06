@@ -18,6 +18,8 @@ pub struct Line {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pseudocode {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<crate::ir::objc::Message>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_calls: Vec<crate::calls::ImportedCall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_parameters: Vec<object_args::Parameter>,
@@ -274,6 +276,9 @@ impl<'nodes> Writer<'nodes> {
         let mut ids = BTreeSet::new();
         for n in from {
             src.extend(n.sources.iter().copied());
+            if let Some(m) = &n.message {
+                src.extend(&m.sources);
+            }
             ids.insert(n.id.clone());
             ids.extend(n.origins.iter().cloned());
             if let Some(origin) = n
@@ -884,6 +889,7 @@ impl<'nodes> Writer<'nodes> {
                         .as_ref()
                         .map(|l| l.operand)
                         .or_else(|| call.indirect_target.as_ref().map(|t| t.operand))
+                        .or_else(|| n.message.as_ref().and_then(|m| m.target_operand))
                         .unwrap_or(operands.len());
                     for (pos, arg) in operands[1..end].iter().enumerate() {
                         let mut value = self.expr(arg, &mut from);
@@ -906,6 +912,7 @@ impl<'nodes> Writer<'nodes> {
                             .parameters
                             .iter()
                             .find(|a| a.position == pos && a.offset.is_none())
+                            && n.message.is_none()
                             && !proto.formals.is_empty()
                             && let Some(name) = &param.name
                         {
@@ -1115,7 +1122,12 @@ impl<'nodes> Writer<'nodes> {
                     } else {
                         String::new()
                     };
-                    let evidence = if call.tail_transfer {
+                    let evidence = if n.message.as_ref().is_some_and(|m| {
+                        m.prototype_status
+                            == crate::ir::objc::PrototypeStatus::InferredRuntimeEncoding
+                    }) {
+                        " /* inferred from Objective-C method encoding */"
+                    } else if call.tail_transfer {
                         " /* tail transfer */"
                     } else if proto.source_order_unknown && !proto.stack_parameters.is_empty() {
                         " /* observed register and stack inputs, source grouping unknown */"
@@ -1170,19 +1182,55 @@ impl<'nodes> Writer<'nodes> {
                             })
                         },
                     );
+                    let invocation = if let Some(m) = &n.message
+                        && let Some(selector) = &m.selector
+                    {
+                        let labels = selector.trim_end_matches(':').split(':');
+                        let body = if args.len() == 2 {
+                            safe_text(selector)
+                        } else {
+                            labels
+                                .zip(&args[2..])
+                                .map(|(l, v)| format!("{}:{v}", safe_text(l)))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        };
+                        let receiver = m
+                            .receiver_origin
+                            .as_ref()
+                            .map(|e| self.expr(e, &mut from))
+                            .unwrap_or_else(|| args[0].clone());
+                        format!("[{receiver} {body}]")
+                    } else {
+                        format!("{callee}({})", args.join(", "))
+                    };
                     self.line(
                         indent,
-                        format!(
-                            "{result}{callee}({});{evidence}{forwarded}",
-                            args.join(", ")
-                        ) + &storage_name
-                            .as_ref()
-                            .filter(|_| proto.return_type.is_none())
-                            .map_or_else(String::new, |s| format!(" /* x8 = {s} */")),
+                        format!("{result}{invocation};{evidence}{forwarded}")
+                            + &storage_name
+                                .as_ref()
+                                .filter(|_| proto.return_type.is_none())
+                                .map_or_else(String::new, |s| format!(" /* x8 = {s} */")),
                         &from,
                     );
                 }
                 "call" => {
+                    if let Some(m) = &n.message {
+                        let mut from = vec![n];
+                        let receiver =
+                            self.expr(m.receiver_origin.as_ref().unwrap_or(&m.receiver), &mut from);
+                        let sel = m.selector.as_ref().map_or_else(
+                            || {
+                                self.expr(
+                                    m.selector_origin.as_ref().unwrap_or(&m.selector_expression),
+                                    &mut from,
+                                )
+                            },
+                            |s| format!("@selector({})", safe_text(s)),
+                        );
+                        self.line(indent,format!("state after_{} = objc_msgSend_unknown_signature({receiver}, {sel});",n.id),&from);
+                        continue;
+                    }
                     if let Term::Apply(op, operands) = &n.expr.term
                         && op == "indirect_call"
                     {
@@ -2091,6 +2139,12 @@ impl CLike {
             ));
         }
         Pseudocode {
+            messages: p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.nodes)
+                .filter_map(|n| n.message.as_deref().cloned())
+                .collect(),
             import_calls: p
                 .blocks
                 .iter()

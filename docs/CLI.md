@@ -43,6 +43,8 @@ The companion must carry a matching Mach-O UUID or ELF build ID. Source lookup u
 
 ### Follow an ARM64 Mach-O call
 
+Objective-C message sites expose `objc_dispatch` in the call graph, `message` on the IR node, and `messages` in pseudocode JSON. For a runtime selector, inspect `selector_expression`. For a known selector, use `prototype_status`, `declaration_dies` and `encodings` to see how Veyra recovered the argument and result types. [Worked instance-message example](CALLS.md#following-an-objective-c-instance-message)
+
 For direct calls through Mach-O import stubs, `disasm --json` and `callgraph --json` expose `import_stub`. The instruction target and graph destination are local stub addresses. The record supplies the section, indirect-table index, symbol-table index, imported name and library install name where available. In `ir --json`, the node’s `import_call` links the branch instruction and stub to the prototype status and caller-side DWARF declaration offsets. `decompile --json` includes the same records in `import_calls`. Use the branch address in `assembly_to_lines` to find the rendered call. [Worked dylib example](CALLS.md#following-a-call-into-another-dylib)
 
 With a matching dSYM, ARM64 and ARM64e Mach-O loads and stores can use named fields such as `p->width`. The member offset, width and storage type must match the access unambiguously. Byte-address casts preserve machine displacements for padding, partial fields and unknown layouts. An exact stride can also produce `p[1].width`. [Examples with executed address checks](MACHO-PSEUDOCODE.md#byte-offsets-and-named-fields)

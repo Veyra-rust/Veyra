@@ -3,6 +3,7 @@ pub(crate) mod a64_auth;
 mod a64_memory;
 pub(crate) mod callbacks;
 pub(crate) mod fp_abi;
+pub mod objc;
 pub mod object_args;
 mod predication;
 pub mod result_storage;
@@ -77,6 +78,8 @@ fn mask(w: u16) -> u64 {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Box<objc::Message>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_call: Option<Box<crate::calls::ImportedCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,6 +407,7 @@ impl Context<'_> {
 }
 fn raw_node(i: &Instruction, n: usize, kind: &str, dest: Option<String>, expr: Expr) -> Node {
     Node {
+        message: None,
         import_call: None,
         unresolved_callback: None,
         call: None,
@@ -1144,6 +1148,16 @@ pub(crate) fn lift_with_calls(
                 &abi,
             ) {
                 if n.kind == "call" {
+                    if let Some(m) = interfaces.messages.get(&i.address) {
+                        let mut m = m.clone();
+                        m.inputs();
+                        m.target_expression = a64_auth::call_target(i, &f.arch);
+                        registers.insert("x0".into(), 64);
+                        if m.dispatch.stub_selref.is_none() {
+                            registers.insert("x1".into(), 64);
+                        }
+                        n.message = Some(Box::new(m));
+                    }
                     if let Some(&stub) = imports.get(&i.address) {
                         use crate::calls::ImportPrototype;
                         let (prototype_status, declaration_dies) = interfaces
@@ -1188,6 +1202,19 @@ pub(crate) fn lift_with_calls(
                         tail,
                         interfaces.callback_origins.get(&i.address),
                     );
+                    if let Some(m) = &n.message
+                        && m.dispatch.stub_selref.is_some()
+                        && let Term::Apply(_, args) = &mut n.expr.term
+                    {
+                        args[2] = m.selector_expression.clone();
+                    }
+                    if let Some(m) = &mut n.message
+                        && let Some(target) = &m.target_expression
+                        && let Term::Apply(_, args) = &mut n.expr.term
+                    {
+                        m.target_operand = Some(args.len());
+                        args.push(target.clone());
+                    }
                     for lane in &proto.result_lanes {
                         registers.insert(lane.register.clone(), 128);
                     }
@@ -1306,6 +1333,7 @@ pub(crate) fn lift_with_calls(
                             incoming: vec![],
                             outputs: vec![],
                             text: None,
+                            message: None,
                             import_call: None,
                             unresolved_callback: None,
                             call: None,
@@ -1393,6 +1421,7 @@ pub(crate) fn lift_with_calls(
                     });
                 }
                 phis.push(Node {
+                    message: None,
                     import_call: None,
                     unresolved_callback: None,
                     call: None,
@@ -1416,6 +1445,18 @@ pub(crate) fn lift_with_calls(
         }
         for n in &mut b.nodes {
             resolve(&mut n.expr, &state);
+            if let Some(m) = &mut n.message {
+                if let Some(t) = &mut m.target_expression {
+                    resolve(t, &state);
+                }
+                resolve(&mut m.receiver, &state);
+                resolve(&mut m.selector_expression, &state);
+                if n.call.is_some()
+                    && let Term::Apply(_, a) = &n.expr.term
+                {
+                    m.explicit_arguments = a[3..m.target_operand.unwrap_or(a.len())].to_vec();
+                }
+            }
             if let Some(c) = &mut n.call
                 && (c.prototype.variadic || c.indirect_target.is_some())
             {
@@ -1466,6 +1507,9 @@ pub(crate) fn lift_with_calls(
         }
         phis.append(&mut b.nodes);
         b.nodes = phis;
+    }
+    if !interfaces.messages.is_empty() {
+        objc::provenance(&mut blocks);
     }
     let frame = crate::frame::recover(&blocks, &f.arch);
     let mut signature = crate::types::signature_with_frame(&blocks, &abi, &frame);

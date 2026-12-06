@@ -1,6 +1,7 @@
 //! Source types and declarations recorded by linked DWARF compilation units.
 mod hfa;
 mod layout;
+mod objc;
 mod stack;
 use crate::{Result, dwarf, image::Image};
 use gimli::{AttributeValue, DebuggingInformationEntry, UnitRef, constants::*};
@@ -65,6 +66,7 @@ struct Budget {
 pub(crate) struct Index {
     records: BTreeMap<usize, Record>,
     selected: Vec<usize>,
+    methods: BTreeMap<String, Vec<usize>>,
     externals: BTreeMap<String, Vec<usize>>,
     entry_points: BTreeMap<u64, Vec<usize>>,
 }
@@ -171,6 +173,19 @@ impl Index {
                         break;
                     }
                 }
+            }
+            if tag == DW_TAG_subprogram
+                && index_entries
+                && entry.attr_value(DW_AT_declaration) == Some(AttributeValue::Flag(true))
+                && let Some(owner) = parent
+                    .and_then(|id| self.records.get(&id))
+                    .filter(|r| r.attributes.contains_key("objc_class"))
+                    .and_then(|r| r.name.as_ref())
+                && let Some(name) = &record.name
+                && name.starts_with(&format!("-[{owner} "))
+                && name.ends_with(']')
+            {
+                self.methods.entry(name.clone()).or_default().push(offset);
             }
             if tag == DW_TAG_subprogram && index_entries {
                 let pc = match entry
@@ -283,6 +298,12 @@ impl Index {
             if let Some(AttributeValue::Flag(yes)) = e.attr_value(DW_AT_prototyped) {
                 attributes.insert("prototyped", json!(yes));
             }
+        }
+        if e.attr_value(DW_AT_APPLE_runtime_class).is_some() {
+            attributes.insert("objc_class", json!(true));
+        }
+        if e.attr_value(DW_AT_artificial) == Some(AttributeValue::Flag(true)) {
+            attributes.insert("artificial", json!(true));
         }
         let ty = e.attr_value(DW_AT_type);
         if let Some(AttributeValue::DebugTypesRef(sig)) = &ty {

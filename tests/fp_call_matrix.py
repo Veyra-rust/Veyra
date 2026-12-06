@@ -122,6 +122,8 @@ def execute(programs, name, registers, calls, memory=None, sp=0x10000, *, candid
                 else:
                     target = c["name"].lstrip("_")
                 supplied = {a["register"]: read(inputs[a["position"]+1]) for a in c["parameters"]}
+                if "message" in n:
+                    target = runtime_targets[(supplied["x0"], supplied["x1"])]
                 location = c.get("result_location")
                 if location:
                     supplied[location["register"]] = read(inputs[location["operand"]])
